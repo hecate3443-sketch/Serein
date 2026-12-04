@@ -151,7 +151,10 @@ class Scenes:
         with Reader(self.database) as reader:
             items=[]
             for row in reader.store.conn.execute("SELECT id FROM documents WHERE kind='scene' AND lifecycle='active'"):
-                obj=reader.read(row[0]);doc=obj['document'];meta=doc['metadata']
+                obj = reader.read(row[0])
+                if not obj['readable']:
+                    continue
+                doc=obj['document'];meta=doc['metadata']
                 refs=[r for r in obj['evidence'] if json.loads(r['source_key'])[0]=='assistant_bridge']
                 at=str(meta.get('date') or meta.get('event_date') or meta.get('created') or doc['created_at'])
                 items.append({'id':doc['id'],'title':doc['title'],'layer':'scene','content':doc['body_md'].strip(),'date':at[:10],'created_at':at,

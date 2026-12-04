@@ -21,6 +21,8 @@ def database_snapshot(database):
     try:
         with closing(sqlite3.connect(Path(database).resolve().as_uri()+'?mode=ro',uri=True)) as src,closing(sqlite3.connect(target)) as dst:
             src.backup(dst)
+            # Compact the export so historical free pages are omitted from the downloadable snapshot.
+            dst.execute('VACUUM')
             if dst.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise ValueError('备份未通过完整性检查')
         return FileResponse(target,filename='serein-backup.db',media_type='application/octet-stream',
             headers={'Cache-Control':'no-store'},background=BackgroundTask(temporary.cleanup))

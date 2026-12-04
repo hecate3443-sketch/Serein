@@ -1,5 +1,6 @@
 """Full local transcript archive; no recent-message table or host discovery."""
 from ..core.store import Store, digest, encode
+from ..core.source_state import active_raw_table
 
 
 class RawMessages:
@@ -10,7 +11,7 @@ class RawMessages:
         if after_id < 0 or not 1 <= limit <= 100:
             raise ValueError('Invalid source pagination')
         with Store(self.database, read_only=True) as store:
-            rows = store.conn.execute('SELECT id,session_id,role,text,created_at FROM raw_events '
+            rows = store.conn.execute(f'SELECT id,session_id,role,text,created_at FROM {active_raw_table(store.conn)} '
                 'WHERE id>? ORDER BY id LIMIT ?', (after_id,limit)).fetchall()
             return {'items':[{**dict(r),'preview':r['text'][:240],'text':None} for r in rows],
                     'next_after_id':rows[-1]['id'] if rows else after_id,'cursor_persisted':False}
@@ -21,7 +22,7 @@ class RawMessages:
         with Store(self.database, read_only=True) as store:
             result=[]
             for key in dict.fromkeys(message_ids):
-                row=store.conn.execute('SELECT * FROM raw_events WHERE id=?',(key,)).fetchone()
+                row=store.conn.execute(f'SELECT * FROM {active_raw_table(store.conn)} WHERE id=?',(key,)).fetchone()
                 if row is None:
                     raise ValueError('Original message not found')
                 result.append({'source_key':encode([row['source'],row['session_id'],row['source_event_id'] or str(key)]),

@@ -199,7 +199,7 @@ def read_material(database,component,pending_id):
         if p._component_signature(data.get('components',[]))!=p._component_signature(p.components(database,data,data['routing_result'],include_materials=False)):
             raise ValueError('待办归线与切分范围不一致，请先重新校验')
         for m in messages:
-            raw=store.conn.execute('SELECT * FROM raw_events WHERE id=?',(m['id'],)).fetchone()
+            raw=store.conn.execute('SELECT * FROM lifecycle_active_raw_events WHERE id=?',(m['id'],)).fetchone()
             if raw is None or _message_key(p.message(raw))!=_message_key(m):raise Conflict('待处理原话已变化，请先核对')
             if store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone():raise Conflict('待处理原话已有结算记录')
         memberships=[u for c in data.get('components',[]) for u in c['memberships']
@@ -246,7 +246,7 @@ def finish_adoptions(conn,plans,processed,event_ids):
             from .pipeline_recovery import _message_key
             from . import pipeline as p
             for message in component['pending_material_read']['messages']:
-                raw=conn.execute('SELECT * FROM raw_events WHERE id=?',(message['id'],)).fetchone()
+                raw=conn.execute('SELECT * FROM lifecycle_active_raw_events WHERE id=?',(message['id'],)).fetchone()
                 if raw is None or _message_key(p.message(raw))!=_message_key(message):raise Conflict('承接的原话已变化，未保存 Event')
             if not all(processed.get(i)=='settled' for i in json.loads(row['source_ids_json'])):continue
             conn.execute("UPDATE pipeline_pending_materials SET status='resolved',resolved_event_ids_json=?,updated_at=? WHERE id=?",
@@ -276,7 +276,7 @@ def resume(database,pending_id,*,replan=False):
         if data.get('runtime_revision')!=p.runtime_revision() and not replan:raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
         from .pipeline_recovery import _message_key
         frozen={m['id']:_message_key(m) for m in data.get('routing_messages',[]) if m['id'] in ids}
-        originals=store.conn.execute('''SELECT r.*, rp.raw_id AS settled_id FROM raw_events r
+        originals=store.conn.execute('''SELECT r.*, rp.raw_id AS settled_id FROM lifecycle_active_raw_events r
             LEFT JOIN raw_processing rp ON rp.raw_id=r.id WHERE r.id IN (SELECT value FROM json_each(?))''',
             (row['source_ids_json'],))
         checked=set()

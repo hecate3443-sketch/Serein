@@ -89,19 +89,19 @@ def counts(store):
     archived = store.conn.execute("SELECT COUNT(*) FROM raw_events").fetchone()[0]
     scope = _admission_scope_clause(store.conn)
     admitted = store.conn.execute(
-        "SELECT COUNT(*) FROM raw_events r WHERE 1=1" + scope
+        "SELECT COUNT(*) FROM lifecycle_active_raw_events r WHERE 1=1" + scope
     ).fetchone()[0]
     # Routed = admitted raw events with a durable route.
     routed = 0
     if _table_exists(store.conn, "pipeline_route_provenance"):
         routed = store.conn.execute(
-            "SELECT COUNT(DISTINCT r.id) FROM raw_events r WHERE 1=1"
+            "SELECT COUNT(DISTINCT r.id) FROM lifecycle_active_raw_events r WHERE 1=1"
             + scope + " AND (r.id IN (SELECT raw_id FROM pipeline_routes) "
             "OR r.id IN (SELECT raw_id FROM pipeline_route_provenance))"
         ).fetchone()[0]
     elif _table_exists(store.conn, "pipeline_routes"):
         routed = store.conn.execute(
-            "SELECT COUNT(DISTINCT r.id) FROM raw_events r WHERE 1=1"
+            "SELECT COUNT(DISTINCT r.id) FROM lifecycle_active_raw_events r WHERE 1=1"
             + scope + " AND r.id IN (SELECT raw_id FROM pipeline_routes)"
         ).fetchone()[0]
     # Processed = admitted raw events recorded by Curator/Writer settlement
@@ -109,7 +109,7 @@ def counts(store):
     processed = 0
     if _table_exists(store.conn, "raw_processing"):
         processed = store.conn.execute(
-            "SELECT COUNT(DISTINCT r.id) FROM raw_events r WHERE 1=1"
+            "SELECT COUNT(DISTINCT r.id) FROM lifecycle_active_raw_events r WHERE 1=1"
             + scope + " AND r.id IN (SELECT raw_id FROM raw_processing)"
         ).fetchone()[0]
     routed = min(routed, admitted)

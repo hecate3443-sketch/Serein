@@ -11,8 +11,8 @@ class Writer:
     def __init__(self, database, *, favorite_policy=None, promotion_policy=None, diary_writer=None):
         # Writing tools cannot initialize a typo path or implicitly migrate a DB.
         with Store(database, read_only=True) as existing:
-            if existing.conn.execute("PRAGMA user_version").fetchone()[0] not in (8,9):
-                raise ValueError("Initialize or migrate the runtime database to schema v8 or v9 first")
+            if existing.conn.execute("PRAGMA user_version").fetchone()[0] not in (8, 9, 10):
+                raise ValueError("Initialize or migrate the runtime database to schema v8..v10 first")
         self.store = Store(database)
         self.favorite_policy = favorite_policy
         self.promotion_policy = promotion_policy

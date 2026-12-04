@@ -240,6 +240,12 @@ def routes(settings, services, auth):
         upstream_session = {'go_session_id': explicit_window} if model.get('opencode_go_session') else {}
         if responses:
             upstream_session['responses'] = True
+        from ..core.source_state import current_generation
+        source_generation = current_generation(settings.database)
+        if getattr(context, "source_lifecycle_generation", 0) != source_generation:
+            context.pending_turn_injections.clear()
+            context.pending_tool_reasoning.clear()
+            context.source_lifecycle_generation = source_generation
         cache_contract={'model':{k:v for k,v in model.items() if k!='api_key'}, 'memory':use_memory,
                         'operit':state['upstream']['operit_enabled'], 'identity':state['identity'],
                         'features':state['features'],'assignments':state['assignments'], 'resume':state['resume'],
@@ -292,7 +298,7 @@ def routes(settings, services, auth):
                 except ValueError as exc:
                     raise HTTPException(413, str(exc)) from None
                 resume_snapshot = {'source_count':len(incoming), 'source_digest':context._turn_injection_messages_digest(incoming),
-                                   'context':resume_context, 'items':resume_items}
+                                   'context':resume_context, 'items':resume_items, 'source_generation':source_generation}
             elif resume_snapshot:
                 resume_context, resume_items = resume_snapshot['context'], resume_snapshot['items']
                 # Preserve the frozen context at its original user anchor while
@@ -340,9 +346,13 @@ def routes(settings, services, auth):
                 body['input'] = native.wire_input(prepared)
         else:
             context._restore_cached_reasoning_content(cache_window,body['messages'])
+        if current_generation(settings.database) != source_generation:
+            raise HTTPException(409, 'Source lifecycle changed during context preparation')
         observation.prepared(selected, summary, recall_state=recall_state, replayed=replay)
         receipt_id = observation.receipt_id
         def completed(message, native_result=None):
+            if current_generation(settings.database) != source_generation:
+                return
             if not message or not context._assistant_message_has_output(message):
                 observation.finish('failed', reason='empty_response')
                 return

@@ -168,7 +168,7 @@ def _frames(database, batch):
                 tracks.assert_before(store,request['active_tracks'],messages[0]['id'],routed_ids=replayed_ids)
         with Store(database,read_only=True) as store:
             for key,value in request.get('routing_frame',{}).get('source_hashes',{}).items():
-                raw=store.conn.execute('SELECT event_hash FROM raw_events WHERE id=?',(int(key),)).fetchone()
+                raw=store.conn.execute('SELECT event_hash FROM lifecycle_active_raw_events WHERE id=?',(int(key),)).fetchone()
                 if raw is None or raw[0]!=value:
                     raise p.RoutingRecoveryError('frozen Router source hash changed: '+str(key))
         cursor += len(messages)
@@ -370,7 +370,7 @@ def _recovery_scope(store, batch_id):
         if ids & stable_ids and (not ids.issubset(stable_ids) or not p.dialogue_unit_is_complete(unit)):
             raise Conflict('本批范围不包含完整问答，不能跳过或拆分')
     for frozen in routing:
-        row = store.conn.execute('SELECT * FROM raw_events WHERE id=?', (frozen['id'],)).fetchone()
+        row = store.conn.execute('SELECT * FROM lifecycle_active_raw_events WHERE id=?', (frozen['id'],)).fetchone()
         if row is None or _message_key(p.message(row)) != _message_key(frozen):
             raise Conflict('原话已变化，请刷新并核对批次')
         if frozen['id'] in stable_ids and store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?', (frozen['id'],)).fetchone():
@@ -463,7 +463,7 @@ def _rebuild(database, batch_id, *, recovery_action=None, max_input_chars=None, 
                     if isinstance(c, dict) and isinstance(c.get('track_id'), str)]
         reserved.extend({'track_id': row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks UNION SELECT track_id FROM pipeline_track_events'))
         for frozen in routing:
-            row = store.conn.execute('SELECT * FROM raw_events WHERE id=?', (frozen['id'],)).fetchone()
+            row = store.conn.execute('SELECT * FROM lifecycle_active_raw_events WHERE id=?', (frozen['id'],)).fetchone()
             if row is None or _message_key(p.message(row)) != _message_key(frozen):
                 raise Conflict('原话已变化，不能静默重建冻结计划')
             processed = store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?', (frozen['id'],)).fetchone()

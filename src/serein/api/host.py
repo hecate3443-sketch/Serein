@@ -65,18 +65,18 @@ def routes(settings, auth):
             if not isinstance(ids,list) or not 1<=len(ids)<=100:
                 raise HTTPException(400,'Select at most 100 messages')
             with Store(settings.database,read_only=True) as store:
-                rows=store.conn.execute('SELECT * FROM raw_events WHERE id IN ('+','.join('?' for _ in ids)+') ORDER BY id',ids).fetchall()
+                rows=store.conn.execute('SELECT * FROM lifecycle_raw_audit WHERE id IN ('+','.join('?' for _ in ids)+') ORDER BY id',ids).fetchall()
                 items=[archive._row_to_event(r) for r in rows]
         else:
             with Store(settings.database,read_only=True) as store:
                 if context:
-                    target=store.conn.execute('SELECT * FROM raw_events WHERE id=?',(context,)).fetchone()
+                    target=store.conn.execute('SELECT * FROM lifecycle_raw_audit WHERE id=?',(context,)).fetchone()
                     if target is None:
                         raise HTTPException(404,'Original context message not found')
                     radius=max(1,min(20,int(body.get('contextRadius') or 6)))
                     scope=(target['source'],target['session_id'])
-                    earlier=store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? ORDER BY id DESC LIMIT ?',(*scope,context,radius)).fetchall()
-                    later=store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id>=? ORDER BY id LIMIT ?',(*scope,context,radius+1)).fetchall()
+                    earlier=store.conn.execute('SELECT * FROM lifecycle_raw_audit WHERE source=? AND session_id=? AND id<? ORDER BY id DESC LIMIT ?',(*scope,context,radius)).fetchall()
+                    later=store.conn.execute('SELECT * FROM lifecycle_raw_audit WHERE source=? AND session_id=? AND id>=? ORDER BY id LIMIT ?',(*scope,context,radius+1)).fetchall()
                     rows=list(reversed(earlier))+later
                     mode='context'
                 else:
@@ -87,7 +87,7 @@ def routes(settings, auth):
                         conditions.append('(source_event_id=? OR CAST(id AS TEXT)=?)');params.extend([query[1:]]*2)
                     elif query:
                         conditions.append('instr(text,?)>0');params.append(query)
-                    rows=store.conn.execute('SELECT * FROM raw_events WHERE '+' AND '.join(conditions)+' ORDER BY id DESC LIMIT ?',(*params,limit+1)).fetchall()
+                    rows=store.conn.execute('SELECT * FROM lifecycle_raw_audit WHERE '+' AND '.join(conditions)+' ORDER BY id DESC LIMIT ?',(*params,limit+1)).fetchall()
                     more=len(rows)>limit;rows=rows[:limit]
                 items=[archive._row_to_event(r) for r in rows]
         messages=[{**r,'content':r['text'],'source_system':r['source'],

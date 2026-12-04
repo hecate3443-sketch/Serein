@@ -8,6 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .source_state import document_lifecycle, raw_lifecycle, source_identity
+
+
+SCHEMA_VERSION = 10
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -33,14 +38,14 @@ class Store:
     def __init__(self, path, *, read_only=False):
         self.path = Path(path)
         self.conn = (sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None)
-                     if read_only else sqlite3.connect(self.path, isolation_level=None))
+                     if read_only else sqlite3.connect(self.path, uri=True, isolation_level=None))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if read_only:
-            if version not in (5, 6, 7, 8, 9) or self.conn.execute("PRAGMA application_id").fetchone()[0] != 0x53524E31:
+            if not 5 <= version <= SCHEMA_VERSION or self.conn.execute("PRAGMA application_id").fetchone()[0] != 0x53524E31:
                 self.close()
-                raise ValueError("Read-only access requires an initialized Serein schema v5..v9 database")
+                raise ValueError(f"Read-only access requires an initialized Serein schema v5..v{SCHEMA_VERSION} database")
             return
         if version == 0:
             if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
@@ -49,7 +54,7 @@ class Store:
             schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
             self.conn.executescript("BEGIN;\n" + schema + "\nCOMMIT;")
             version = 1
-        elif version not in (1, 2, 3, 4, 5, 6, 7, 8, 9) or self.conn.execute("PRAGMA application_id").fetchone()[0] != 0x53524E31:
+        elif not 1 <= version <= SCHEMA_VERSION or self.conn.execute("PRAGMA application_id").fetchone()[0] != 0x53524E31:
             self.close()
             raise ValueError(f"Unsupported Serein schema version: {version}")
         if version == 1:
@@ -83,6 +88,14 @@ class Store:
         if version == 8:
             migration = Path(__file__).with_name("schema_v9.sql").read_text(encoding="utf-8")
             self.conn.executescript("BEGIN;\n" + migration + "\nCOMMIT;")
+            version = 9
+        if version == 9:
+            migration = Path(__file__).with_name("schema_v10.sql").read_text(encoding="utf-8")
+            try:
+                self.conn.executescript("BEGIN;\n" + migration + "\nCOMMIT;")
+            except BaseException:
+                self.close()
+                raise
 
     def close(self):
         self.conn.close()
@@ -100,19 +113,21 @@ class Store:
         if owns_transaction:
             self.conn.execute('BEGIN IMMEDIATE')
         name = "s" + uuid4().hex
-        self.conn.execute(f"SAVEPOINT {name}")
+        opened = False
         try:
+            self.conn.execute(f"SAVEPOINT {name}")
+            opened = True
             yield
-        except BaseException:
-            self.conn.execute(f"ROLLBACK TO {name}")
-            self.conn.execute(f"RELEASE {name}")
-            if owns_transaction:
-                self.conn.rollback()
-            raise
-        else:
             self.conn.execute(f"RELEASE {name}")
             if owns_transaction:
                 self.conn.commit()
+        except BaseException:
+            if owns_transaction:
+                self.conn.rollback()
+            elif opened and self.conn.in_transaction:
+                self.conn.execute(f"ROLLBACK TO {name}")
+                self.conn.execute(f"RELEASE {name}")
+            raise
 
     def create(self, document_id, kind, title, body_md, *, lifecycle="active",
                manual_surface=True, metadata=None, revision=1, created_at=None,
@@ -194,14 +209,20 @@ class Store:
             raise ValueError("Evidence needs a source identity and nonempty content")
         sha = digest(content)
         source_id = "source_" + digest(encode([source_key, sha]))
-        self.conn.execute("INSERT OR IGNORE INTO sources VALUES (?, ?, ?, ?, ?)",
-                          (source_id, source_key, content, sha, encode(metadata or {})))
+        with self.transaction(immediate=True):
+            if raw_lifecycle(self.conn, *source_identity(source_key, metadata or {})) != "active":
+                raise Conflict("The source is unavailable for evidence binding")
+            self.conn.execute("INSERT OR IGNORE INTO sources VALUES (?, ?, ?, ?, ?)",
+                              (source_id, source_key, content, sha, encode(metadata or {})))
         return source_id
 
     def bind(self, document_id, source_id, *, binding_id=None, metadata=None,
              active=True, record_action=True, actor="user"):
         binding_id = binding_id or "binding_" + digest(encode([document_id, source_id]))
         with self.transaction():
+            source = self.conn.execute("SELECT source_key,metadata_json FROM sources WHERE id=?", (source_id,)).fetchone()
+            if source and raw_lifecycle(self.conn, *source_identity(source[0], json.loads(source[1]))) != "active":
+                raise Conflict("The source is unavailable for evidence binding")
             old = self.conn.execute("SELECT * FROM evidence_bindings WHERE id=?",
                                     (binding_id,)).fetchone()
             if old and (old["document_id"] != document_id or old["source_id"] != source_id):
@@ -233,6 +254,9 @@ class Store:
         if not document:
             raise KeyError(document_id)
         reasons = []
+        source_state = document_lifecycle(self.conn, document_id)
+        if source_state != "active":
+            reasons.append("source_" + source_state)
         if document["lifecycle"] != "active":
             reasons.append(document["lifecycle"])
         if document["manual_surface"] != 1:
@@ -241,7 +265,8 @@ class Store:
             reasons.append("narrative_requires_intent")
         covering = []
         if document["kind"] == "event":
-            if self.promoted_scene(document_id):
+            promoted = self.promoted_scene(document_id)
+            if promoted and document_lifecycle(self.conn, promoted["id"]) == "active":
                 reasons.append("promoted_to_scene")
             if self.conn.execute("SELECT 1 FROM event_replacements WHERE predecessor_id=?",
                                  (document_id,)).fetchone():
@@ -256,6 +281,7 @@ class Store:
                 "AND b.active=1 AND b.source_id=e.source_id)) ORDER BY s.id",
                 (document_id, document_id),
             )]
+            covering = [key for key in covering if document_lifecycle(self.conn, key) == "active"]
             if covering:
                 reasons.append("covered_by_scene")
         return {"document_id": document_id, "can_surface": not reasons,

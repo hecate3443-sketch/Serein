@@ -2,6 +2,7 @@
 import json
 import re
 from .store import Store, encode
+from .source_state import document_lifecycle
 
 
 def source_keys(entries):
@@ -34,7 +35,8 @@ def read_source_scenes(conn, entries):
             'JOIN revisions r ON r.document_id=d.id AND r.number=d.revision '
             'WHERE s.source_key IN (' + ','.join('?' for _ in chunk) + ') ORDER BY d.id,s.source_key', chunk)
         for row in rows:
-            if requested[row['source_key']] != row['content_sha256']:
+            if (requested[row['source_key']] != row['content_sha256']
+                    or document_lifecycle(conn, row['id']) != 'active'):
                 continue
             item = matches.setdefault(row['id'], {
                 'scene_id': row['id'], 'revision': row['revision'], 'status': row['lifecycle'],

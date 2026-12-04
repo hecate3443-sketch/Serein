@@ -4,6 +4,8 @@ database = "./.runtime/serein.db"
 index = "./.runtime/recall-index.sqlite"
 [runtime]
 writable = true
+# Phase 4E-A synthetic rehearsal only. Keep disabled until Phase 4E-C passes.
+source_lifecycle = false
 [recall]
 direct_threshold = 0.65
 max_cards = 2

@@ -197,6 +197,9 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         app.include_router(model_routes(settings, services, auth))
         from .host import routes as host_routes
         app.include_router(host_routes(settings, auth))
+        if settings.source_lifecycle:
+            from .source_lifecycle import routes as source_lifecycle_routes
+            app.include_router(source_lifecycle_routes(settings, auth))
         from .event_mailbox import routes as mailbox_routes
         app.include_router(mailbox_routes(settings, services, auth))
         from .personal import routes as personal_routes

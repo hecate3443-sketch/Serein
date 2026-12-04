@@ -5,6 +5,7 @@ import httpx
 from fastapi import HTTPException
 
 from ..core.store import Store, encode
+from ..core.source_state import active_raw_table
 
 
 def dialogue_part(part):
@@ -136,7 +137,7 @@ def previous_tool_turn(database, model, window, body, items):
                                       (reference_key(model, window, ref),)).fetchone()
             if not link:
                 continue
-            row = store.conn.execute("SELECT * FROM raw_events WHERE id=? AND session_id=? AND source='serein_chat' AND role='user'",
+            row = store.conn.execute(f"SELECT * FROM {active_raw_table(store.conn)} WHERE id=? AND session_id=? AND source='serein_chat' AND role='user'",
                                      (json.loads(link[0]), window)).fetchone()
             if row:
                 meta = json.loads(row['metadata_json'])
