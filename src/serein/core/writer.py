@@ -4,6 +4,7 @@ import json
 from datetime import date, datetime, timezone
 from uuid import uuid4
 
+from .source_state import is_document_active
 from .store import Store, Conflict, digest, encode, now, promoted_scene_id
 
 
@@ -65,6 +66,8 @@ class Writer:
             return result
 
     def _current(self, document_id, revision):
+        if not is_document_active(self.store.conn, document_id):
+            raise Conflict("Inactive objects cannot be modified")
         doc = self.store.read(document_id)
         if doc is None or doc["revision"] != revision:
             raise Conflict("Object is missing or its revision changed")

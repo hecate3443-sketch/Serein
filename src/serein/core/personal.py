@@ -2,6 +2,7 @@
 
 import json
 from uuid import uuid4
+from .source_state import active_document_clause, is_document_active
 from .store import Store, Conflict, encode, now
 from .reader import Reader
 
@@ -56,6 +57,8 @@ class Personal:
         """Save using the caller's transaction, including memory-write receipts."""
         value=Personal.validate(scope,key,value,document_id,deleted=deleted)
         if scope in ('favorite','annotation'):
+            if not deleted and not is_document_active(store.conn, document_id):
+                raise Conflict('Inactive memory is not available for personal marks')
             doc=store.read(document_id)
             if not doc or doc['lifecycle']=='deleted' or doc['kind'] not in ('scene','event','narrative'):
                 raise ValueError('Memory is not available for personal marks')
@@ -77,8 +80,9 @@ class Personal:
     def list(self, scope, *, offset=0, limit=500):
         if scope not in SCOPES or not 1<=limit<=500 or offset<0:raise ValueError('Invalid personal list options')
         with Store(self.database,read_only=True) as store:
+            active_doc = active_document_clause(store.conn, 'd.id')
             rows=store.conn.execute('SELECT p.* FROM personal_records p LEFT JOIN documents d ON d.id=p.document_id '
-                "WHERE p.scope=? AND p.deleted=0 AND (p.document_id IS NULL OR d.lifecycle!='deleted') "
+                f"WHERE p.scope=? AND p.deleted=0 AND (p.document_id IS NULL OR (d.lifecycle!='deleted' AND {active_doc})) "
                 'ORDER BY p.key LIMIT ? OFFSET ?',(scope,limit+1,offset)).fetchall()
             return {'items':[self.record(r) for r in rows[:limit]],'has_more':len(rows)>limit,'next_offset':offset+limit}
 
@@ -91,7 +95,7 @@ class Personal:
                 value=self.validate(scope,key,item['value'],document_id)
                 if scope in ('favorite','annotation'):
                     doc=store.read(document_id)
-                    if not doc or doc['lifecycle']=='deleted':
+                    if not doc or doc['lifecycle']=='deleted' or not is_document_active(store.conn, document_id):
                         skipped.append(key);continue
                 # Existing values and deletion tombstones always win over stale browsers.
                 stamp=now()

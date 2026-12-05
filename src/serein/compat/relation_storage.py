@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 from contextlib import closing
 
+from ..core.source_state import is_document_active
 from ..core.store import Store, encode
 
 
@@ -37,7 +38,7 @@ def project_relations(conn):
                     and row['accepted_by']=='legacy_migration' and row['relation_type'] not in SCENE_RELATION_TYPES):continue
                 previous=conn.execute('SELECT metadata_json FROM scene_relations WHERE id=?',(row[field],)).fetchone()
                 if row['active'] and (previous is None or previous[0]!=encode(meta)):
-                    owners=[store.read(row[name+'_scene_id']) for name in ('source','target')]
+                    owners=[store.read(row[name+'_scene_id']) if is_document_active(conn, row[name+'_scene_id']) else None for name in ('source','target')]
                     error=SceneEdgeStore._current_edge_error(meta,*(scene_payload(doc) if doc else None for doc in owners))
                     if error:raise ValueError('Scene edge changed before commit: '+error)
                 conn.execute('INSERT INTO scene_relations VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET '

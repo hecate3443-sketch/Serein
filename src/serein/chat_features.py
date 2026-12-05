@@ -123,7 +123,8 @@ def delivered(database, window_id, receipt):
                         meta.update(surfaced=True, surfaced_at=now())
                         Dreams.save_record(store, meta, row['body_md'])
                         Dreams.log_event(store,'surfaced',{'dream_id':key,'generated_at':meta.get('generated_at'),'surfaced_at':meta['surfaced_at'],'reason':'morning'})
-                store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json', ('dream_morning_day',encode(day)))
+                if not key or row:
+                    store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json', ('dream_morning_day',encode(day)))
         row=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('anti_retreat:'+window_id,)).fetchone()
         if row:
             saved=json.loads(row[0]);pending=saved.get('pending',{})

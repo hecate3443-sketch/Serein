@@ -5,7 +5,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from threading import RLock
 
-from ..core.source_state import active_document_clause, is_document_active
+from ..core.source_state import active_document_clause, inactive_document_ids, is_document_active
 from ..core.store import Store, digest, encode, now
 from ..core.notebook import resolve_entry
 from ..ingest.legacy_narrative import KINDS, add_material
@@ -64,6 +64,8 @@ class Narratives(NarrativeRollStore):
         return {**self.read(narrative_id), 'status': 'updated'}
 
     def delete(self, narrative_id, expected_revision):
+        if not is_document_active(self.store.conn, narrative_id):
+            return {'status': 'not_found', 'reason': 'narrative_not_found'}
         current = self.store.read(narrative_id)
         if not current or current['kind'] != 'narrative':
             return {'status': 'not_found', 'reason': 'narrative_not_found'}
@@ -244,10 +246,29 @@ class RevisionInbox(NarrativeRevisionInbox):
     def __init__(self, store):
         self.store = store
         self._lock = RLock()
+        self._filter_inactive = False
+
+    @staticmethod
+    def proposal_is_active(item, inactive):
+        if not inactive or not isinstance(item, dict):
+            return True
+        for field in ('narrative_id', 'resolved_narrative_id', 'source_id', 'latest_material_id'):
+            value = str(item.get(field) or '').strip()
+            if value and value in inactive:
+                return False
+        for field in ('source_event_ids', 'source_scene_ids'):
+            if any(str(value) in inactive for value in item.get(field) or []):
+                return False
+        return True
 
     def list(self, **kwargs):
         """Keep program-generated Arc hints visible, including older cue matches."""
-        return super().list(exclude_proposal_kind='new_roll_candidate', **kwargs)
+        previous = self._filter_inactive
+        self._filter_inactive = True
+        try:
+            return super().list(exclude_proposal_kind='new_roll_candidate', **kwargs)
+        finally:
+            self._filter_inactive = previous
 
     def retire_model_candidates(self):
         raw = self._load()
@@ -295,8 +316,12 @@ class RevisionInbox(NarrativeRevisionInbox):
     def _load(self):
         rows = self.store.conn.execute('SELECT metadata_json FROM narrative_proposals ORDER BY rowid')
         state = self.store.conn.execute("SELECT value_json FROM background_state WHERE name='narrative_inbox'").fetchone()
+        items = [json.loads(row[0]) for row in rows]
+        if self._filter_inactive:
+            inactive = inactive_document_ids(self.store.conn)
+            items = [item for item in items if self.proposal_is_active(item, inactive)]
         return {**(json.loads(state[0]) if state else {}),
-                'schema_version': 'narrative-revision-inbox-v1', 'items': [json.loads(row[0]) for row in rows]}
+                'schema_version': 'narrative-revision-inbox-v1', 'items': items}
 
     def _save(self, raw):
         # Review/scout operations run inside the same database transaction as a

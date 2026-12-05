@@ -1177,3 +1177,580 @@ class SourceLifecycleTests(unittest.TestCase):
                                            recent_events=UNAFFECTED, scene_ids=["scene_ws_ok"], expected_revision=1)
                         self.assertEqual(ok_edit["status"], "saved")
                         self.assertEqual(ok_edit["revision"], 2)
+
+    def test_event_mailbox_excludes_inactive_across_http_mcp_and_writes(self):
+        from serein.deployment import save_settings
+        from serein.extensions.optional import tools_for
+
+        for action in ("hide", "supersede"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.ingest("independent-2", "second active message", source="v4:elsewhere")
+                ev = Events(self.settings.database)
+                secret_a = f"mailbox-secret-approved-{action}"
+                secret_p = f"mailbox-secret-pending-{action}"
+                ev_aff_app = ev.settle(f"mb-aff-app-{action}", [{
+                    "type": "event", "title": "Affected Approved", "body": secret_a, "recallable": True,
+                    "source_refs": [{"source_system": FIRST, "session_id": "window", "message_id": "original",
+                                     "role": "user", "created_at": "2026-10-01T01:00:00Z",
+                                     "content": CANARY, "binding_method": "archive_pipeline"}],
+                }])["items"][0]["item_id"]
+                ev_aff_pend = ev.settle(f"mb-aff-pend-{action}", [{
+                    "type": "event", "title": "Affected Pending", "body": secret_p, "recallable": True,
+                    "source_refs": [{"source_system": FIRST, "session_id": "window", "message_id": "original",
+                                     "role": "user", "created_at": "2026-10-01T02:00:00Z",
+                                     "content": CANARY, "binding_method": "archive_pipeline"}],
+                }])["items"][0]["item_id"]
+                ev_ok_app = ev.settle(f"mb-ok-app-{action}", [{
+                    "type": "event", "title": "Active Approved", "body": UNAFFECTED, "recallable": True,
+                    "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "independent",
+                                     "role": "user", "created_at": "2026-10-01T03:00:00Z",
+                                     "content": UNAFFECTED, "binding_method": "archive_pipeline"}],
+                }])["items"][0]["item_id"]
+                ev_ok_pend = ev.settle(f"mb-ok-pend-{action}", [{
+                    "type": "event", "title": "Active Pending", "body": "second active event body", "recallable": True,
+                    "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "independent-2",
+                                     "role": "user", "created_at": "2026-10-01T04:00:00Z",
+                                     "content": "second active message", "binding_method": "archive_pipeline"}],
+                }])["items"][0]["item_id"]
+                # Make inactive Events sort strictly earlier by created_at so limit=1 tests pre-limit filtering.
+                with Store(self.settings.database) as store:
+                    store.conn.execute("UPDATE documents SET created_at='2026-10-01T00:01:00Z' WHERE id=?", (ev_aff_app,))
+                    store.conn.execute("UPDATE documents SET created_at='2026-10-01T00:02:00Z' WHERE id=?", (ev_aff_pend,))
+                    store.conn.execute("UPDATE documents SET created_at='2026-10-01T00:03:00Z' WHERE id=?", (ev_ok_app,))
+                    store.conn.execute("UPDATE documents SET created_at='2026-10-01T00:04:00Z' WHERE id=?", (ev_ok_pend,))
+
+                save_settings(self.settings.database, {"features": {"event_to_scene": True}})
+                client = self.client()
+                for op_suffix, eid in (("aff", ev_aff_app), ("ok", ev_ok_app)):
+                    r = client.post(f"/api/event-mailbox/{eid}", json={
+                        "operation_id": f"mb-sel-{op_suffix}-{action}", "action": "select",
+                        "expected_revision": 1, "expected_queue_revision": 0,
+                    }, headers=AUTH)
+                    self.assertEqual(r.status_code, 200, r.text)
+
+                self.assertEqual(self.post(client, action, operation_id=f"op-mb-{action}").status_code, 200)
+
+                # HTTP list: pending/approved/all exclude inactive and backfill limit=1 with active Events.
+                for status, expected_id in (("pending", ev_ok_pend), ("approved", ev_ok_app)):
+                    res = client.get(f"/api/event-mailbox?status={status}&limit=1", headers=AUTH)
+                    self.assertEqual(res.status_code, 200, res.text)
+                    payload = res.json()
+                    self.assertEqual([it["event_id"] for it in payload["items"]], [expected_id])
+                    self.assertEqual(payload["counts"]["pending"], 1)
+                    self.assertEqual(payload["counts"]["approved"], 1)
+                    self.assertNotIn(secret_a, res.text)
+                    self.assertNotIn(secret_p, res.text)
+
+                # HTTP read: inactive returns 400 (unavailable) without leaking title/body/draft.
+                for eid in (ev_aff_app, ev_aff_pend):
+                    rd = client.get(f"/api/event-mailbox/{eid}", headers=AUTH)
+                    self.assertEqual(rd.status_code, 400)
+                    self.assertNotIn(secret_a, rd.text)
+                    self.assertNotIn(secret_p, rd.text)
+
+                # MCP list_event_mailbox & read_event_mailbox exclude inactive and backfill limit=1.
+                tools = tools_for(self.settings)
+                mcp_list = tools["list_event_mailbox"](limit=1)
+                self.assertEqual([it["event_id"] for it in mcp_list["items"]], [ev_ok_app])
+                self.assertNotIn(secret_a, json.dumps(mcp_list, ensure_ascii=False))
+                with self.assertRaises(ValueError):
+                    tools["read_event_mailbox"](ev_aff_app)
+                self.assertEqual(tools["read_event_mailbox"](ev_ok_app)["event_id"], ev_ok_app)
+
+                # HTTP write mutations on inactive Event are rejected with 409 and leave DB unchanged.
+                with Store(self.settings.database, read_only=True) as store:
+                    pr_before = [dict(r) for r in store.conn.execute("SELECT * FROM personal_records ORDER BY scope,key")]
+                    wr_before = [dict(r) for r in store.conn.execute("SELECT * FROM write_receipts ORDER BY operation_id")]
+                for act, eid, qrev, extra in (
+                    ("select", ev_aff_pend, 0, {}),
+                    ("draft", ev_aff_app, 1, {"title": "Mutated", "body_md": "Mutated"}),
+                    ("restore", ev_aff_app, 1, {}),
+                    ("remove", ev_aff_app, 1, {}),
+                ):
+                    w = client.post(f"/api/event-mailbox/{eid}", json={
+                        "operation_id": f"mb-rej-{act}-{action}", "action": act,
+                        "expected_revision": 1, "expected_queue_revision": qrev, **extra,
+                    }, headers=AUTH)
+                    self.assertEqual(w.status_code, 409, w.text)
+                    self.assertNotIn(secret_a, w.text)
+                    self.assertNotIn(secret_p, w.text)
+                with Store(self.settings.database, read_only=True) as store:
+                    self.assertEqual([dict(r) for r in store.conn.execute("SELECT * FROM personal_records ORDER BY scope,key")], pr_before)
+                    self.assertEqual([dict(r) for r in store.conn.execute("SELECT * FROM write_receipts ORDER BY operation_id")], wr_before)
+
+                # Active Event mutations still work normally.
+                ok_draft = client.post(f"/api/event-mailbox/{ev_ok_app}", json={
+                    "operation_id": f"mb-ok-draft-{action}", "action": "draft",
+                    "expected_revision": 1, "expected_queue_revision": 1,
+                    "title": "Updated Draft", "body_md": "Updated active draft body",
+                }, headers=AUTH)
+                self.assertEqual(ok_draft.status_code, 200, ok_draft.text)
+
+    def test_scene_edges_and_proposals_exclude_inactive_and_block_writes(self):
+        import asyncio
+        from serein.compat.background import SceneReader, germany_config
+        from serein.compat.germany.scene_linker import SceneEdgeProposalStore, SceneEdgeStore, SceneLinker, _scene_hash
+
+        for action in ("hide", "supersede"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.ingest("independent-2", "second unrelated text", source="v4:elsewhere")
+                secret_ev = f"secret-scene-edge-evidence-{action}"
+                secret_reason = f"secret-scene-edge-reason-{action}"
+
+                # Create authored Scenes: 2 affected (sc_aff1, sc_aff2) and 2 active (sc_ok1, sc_ok2).
+                with Store(self.settings.database) as store, store.transaction():
+                    for sid, title, body, ref in (
+                        ("sc_aff1", "Aff Scene 1", secret_ev, (FIRST, "original", CANARY)),
+                        ("sc_aff2", "Aff Scene 2", secret_ev + " two", (FIRST, "original", CANARY)),
+                        ("sc_ok1", "OK Scene 1", UNAFFECTED, ("v4:elsewhere", "independent", UNAFFECTED)),
+                        ("sc_ok2", "OK Scene 2", "second unrelated text", ("v4:elsewhere", "independent-2", "second unrelated text")),
+                    ):
+                        store.create(sid, "scene", title, body, metadata={
+                            "object_kind": "scene", "memory_value_source": "authored_scene",
+                            "active": True, "scene_status": "active", "date": "2026-10-01",
+                            "scene_cues": ["cue1"], "canonical_domain": "general",
+                        })
+                        src_id = store.add_source(encode([ref[0], "window", ref[1]]), ref[2],
+                                                  metadata={"source_system": ref[0], "session_id": "window", "message_id": ref[1]})
+                        store.bind(sid, src_id, actor="test")
+
+                scenes_api = Scenes(self.settings.database)
+                hashes = {sid: _scene_hash(scenes_api.read(sid)) for sid in ("sc_aff1", "sc_aff2", "sc_ok1", "sc_ok2")}
+                cfg = {"serein_database": str(self.settings.database)}
+                prop_store = SceneEdgeProposalStore(cfg)
+                edge_store = SceneEdgeStore(cfg, create=True)
+
+                # Seed edges: source-inactive, target-inactive, both-inactive, and active-active.
+                with closing(edge_store._connect()) as conn:
+                    for eid, src, dst, sev, tev, rsn, ts in (
+                        ("edge_src_aff", "sc_aff1", "sc_ok1", secret_ev, UNAFFECTED, secret_reason, "2026-10-02T05:00:00Z"),
+                        ("edge_tgt_aff", "sc_ok1", "sc_aff1", UNAFFECTED, secret_ev, secret_reason, "2026-10-02T04:00:00Z"),
+                        ("edge_both_aff", "sc_aff1", "sc_aff2", secret_ev, secret_ev + " two", secret_reason, "2026-10-02T03:00:00Z"),
+                        ("edge_ok", "sc_ok1", "sc_ok2", UNAFFECTED, "second unrelated text", "active reason", "2026-10-02T01:00:00Z"),
+                    ):
+                        conn.execute(
+                            """INSERT INTO scene_edges(edge_id,source_scene_id,target_scene_id,relation_type,directionality,
+                               confidence,reason,source_evidence,target_evidence,source_hash,target_hash,proposal_id,
+                               linker_version,active,accepted_at,lifecycle_status,updated_at)
+                               VALUES (?,?,?,'continues','directed',0.9,?,?,?,?,?,?,'scene-linker-v2',1,?,'active',?)""",
+                            (eid, src, dst, rsn, sev, tev, hashes[src], hashes[dst], "p_" + eid, ts, ts),
+                        )
+                    conn.commit()
+
+                # Seed proposals covering source/target/both inactive + active-active across statuses;
+                # give inactive proposals newer updated_at so limit=1 verifies pre-limit filtering.
+                pid_src = "scene_edge_" + "1" * 24
+                pid_tgt = "scene_edge_" + "2" * 24
+                pid_both = "scene_edge_" + "3" * 24
+                pid_sup = "scene_edge_" + "4" * 24
+                pid_acc = "scene_edge_" + "5" * 24
+                pid_ok = "scene_edge_" + "a" * 24
+                with closing(prop_store._connect()) as conn:
+                    for pid, anc, cand, src, dst, sev, tev, rsn, st_val, ts in (
+                        (pid_src, "sc_aff1", "sc_ok1", "sc_aff1", "sc_ok1", secret_ev, UNAFFECTED, secret_reason, "pending", "2026-10-02T09:00:00Z"),
+                        (pid_tgt, "sc_ok1", "sc_aff1", "sc_ok1", "sc_aff1", UNAFFECTED, secret_ev, secret_reason, "pending", "2026-10-02T08:00:00Z"),
+                        (pid_both, "sc_aff1", "sc_aff2", "sc_aff1", "sc_aff2", secret_ev, secret_ev + " two", secret_reason, "pending", "2026-10-02T07:00:00Z"),
+                        (pid_sup, "sc_aff1", "sc_ok2", "sc_aff1", "sc_ok2", secret_ev, "second unrelated text", secret_reason, "superseded", "2026-10-02T06:00:00Z"),
+                        (pid_acc, "sc_ok2", "sc_aff1", "sc_ok2", "sc_aff1", "second unrelated text", secret_ev, secret_reason, "accepted", "2026-10-02T05:00:00Z"),
+                        (pid_ok, "sc_ok1", "sc_ok2", "sc_ok1", "sc_ok2", UNAFFECTED, "second unrelated text", "active proposal reason", "pending", "2026-10-02T01:00:00Z"),
+                    ):
+                        conn.execute(
+                            """INSERT INTO scene_edge_proposals(proposal_id,anchor_scene_id,candidate_scene_id,
+                               source_scene_id,target_scene_id,relation_type,directionality,confidence,reason,
+                               source_evidence,target_evidence,anchor_hash,candidate_hash,model,linker_version,
+                               canonical_edge_id,proposal_origin,created_by,status,created_at,updated_at)
+                               VALUES (?,?,?,?,?,'resolves','directed',0.85,?,?,?,?,?,'test','scene-linker-v2',
+                               '','manual','dashboard',?,?,?)""",
+                            (pid, anc, cand, src, dst, rsn, sev, tev, hashes[anc], hashes[cand], st_val, ts, ts),
+                        )
+                    conn.commit()
+
+                client = self.client()
+                self.assertEqual(self.post(client, action, operation_id=f"op-se-{action}").status_code, 200)
+
+                # 1. SceneEdgeStore & GET /api/scene-edges exclude all 3 inactive edges, keep active-active.
+                self.assertEqual([e["edge_id"] for e in edge_store.list_edges(include_inactive=True)], ["edge_ok"])
+                edges_http = client.get("/api/scene-edges?include_inactive=true", headers=AUTH)
+                self.assertEqual(edges_http.status_code, 200, edges_http.text)
+                self.assertEqual([e["edge_id"] for e in edges_http.json()["edges"]], ["edge_ok"])
+                self.assertNotIn(secret_ev, edges_http.text)
+                self.assertNotIn(secret_reason, edges_http.text)
+
+                # 2. SceneEdgeProposalStore & GET /api/scene-edge-proposals across all statuses + by ID + limit=1.
+                for st_filter, expected_ids in (
+                    ("pending", [pid_ok]),
+                    ("all", [pid_ok]),
+                    ("superseded", []),
+                    ("accepted", []),
+                ):
+                    listed = prop_store.list(status=st_filter, limit=1)
+                    self.assertEqual([p["proposal_id"] for p in listed], expected_ids)
+                    resp = client.get(f"/api/scene-edge-proposals?status={st_filter}&limit=1", headers=AUTH)
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    self.assertEqual([p["proposal_id"] for p in resp.json()["proposals"]], expected_ids)
+                    self.assertNotIn(secret_ev, resp.text)
+                    self.assertNotIn(secret_reason, resp.text)
+                for pid in (pid_src, pid_tgt, pid_both, pid_sup, pid_acc):
+                    self.assertIsNone(prop_store.get(pid))
+                    by_id = client.get(f"/api/scene-edge-proposals?proposal_id={pid}", headers=AUTH)
+                    self.assertEqual(by_id.status_code, 200)
+                    self.assertEqual(by_id.json()["proposals"], [])
+                    self.assertNotIn(secret_ev, by_id.text)
+                self.assertIsNotNone(prop_store.get(pid_ok))
+
+                # 3. Nullable optional scene columns in SQLite are not falsely filtered as inactive.
+                with closing(sqlite3.connect(":memory:")) as mc:
+                    mc.row_factory = sqlite3.Row
+                    mc.execute("CREATE TABLE source_lifecycle_sources(raw_id INT)")
+                    mc.execute("CREATE TABLE source_lifecycle_documents(document_id TEXT, raw_id INT)")
+                    mc.execute("INSERT INTO source_lifecycle_documents VALUES ('sc_aff1', 1)")
+                    mc.execute("CREATE TABLE scene_edge_proposals(proposal_id TEXT, anchor_scene_id TEXT, candidate_scene_id TEXT, source_scene_id TEXT, target_scene_id TEXT)")
+                    mc.execute("INSERT INTO scene_edge_proposals VALUES ('p_null','sc_ok1',NULL,'sc_ok1',NULL)")
+                    mc.execute("INSERT INTO scene_edge_proposals VALUES ('p_bad','sc_aff1',NULL,'sc_aff1',NULL)")
+                    clauses = " AND ".join(SceneEdgeProposalStore._active_proposal_clauses(mc))
+                    ids = [r[0] for r in mc.execute(f"SELECT proposal_id FROM scene_edge_proposals WHERE {clauses}").fetchall()]
+                    self.assertEqual(ids, ["p_null"])
+
+                # 4. State changes on inactive proposals and edges are rejected with zero side effects.
+                with Store(self.settings.database, read_only=True) as store:
+                    edges_before = [dict(r) for r in store.conn.execute("SELECT * FROM scene_edges ORDER BY edge_id")]
+                    props_before = [dict(r) for r in store.conn.execute("SELECT * FROM scene_edge_proposals ORDER BY proposal_id")]
+                self.assertIsNone(prop_store.promote(pid_src, reviewed_by="tester"))
+                self.assertIsNone(prop_store.set_status(pid_tgt, "rejected", expected_status="pending", reviewed_by="tester"))
+                linker = SceneLinker(germany_config(self.settings))
+                reader = SceneReader(self.settings.database)
+                rev_acc = asyncio.run(linker.review_proposal(pid_src, "accept", "ACCEPT_SCENE_EDGE", reader))
+                self.assertEqual(rev_acc["status"], "not_found")
+                rev_rej = asyncio.run(linker.review_proposal(pid_tgt, "reject", "REJECT_SCENE_EDGE", reader))
+                self.assertEqual(rev_rej["status"], "not_found")
+                self.assertEqual(edge_store.deactivate_edge("edge_src_aff", scene_id="sc_ok1")["status"], "not_found")
+                with Store(self.settings.database, read_only=True) as store:
+                    self.assertEqual([dict(r) for r in store.conn.execute("SELECT * FROM scene_edges ORDER BY edge_id")], edges_before)
+                    self.assertEqual([dict(r) for r in store.conn.execute("SELECT * FROM scene_edge_proposals ORDER BY proposal_id")], props_before)
+
+                # 5. Active-active proposal acceptance still works normally.
+                rev_ok = asyncio.run(linker.review_proposal(pid_ok, "accept", "ACCEPT_SCENE_EDGE", reader))
+                self.assertEqual(rev_ok["status"], "accepted")
+
+    def test_privacy_delete_purges_configured_index_dream_vectors_atomically(self):
+        import asyncio
+        from serein.compat.dream_vectors import DreamVectors
+        from serein.compat.dreams import Dreams
+
+        self.create_scene("scene_dv_aff", DERIVED, [(FIRST, "original", CANARY)])
+        self.create_scene("scene_dv_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+        with Store(self.settings.database) as store:
+            Dreams.save_record(store, {
+                "dream_id": "dream_dv_aff", "generated_at": "2026-10-02T09:00:00Z", "local_date": "2026-10-02",
+                "ai_name": "Serein", "surfaced": False, "source_bucket_ids": ["scene_dv_aff"], "recall_cues": ["aff cue"],
+            }, "affected dream body")
+            Dreams.save_record(store, {
+                "dream_id": "dream_dv_ok", "generated_at": "2026-10-02T08:00:00Z", "local_date": "2026-10-02",
+                "ai_name": "Serein", "surfaced": False, "source_bucket_ids": ["scene_dv_ok"], "recall_cues": ["ok cue"],
+            }, "active dream body")
+
+        # 1. Missing dream_vectors table in settings.index does not fail hide or privacy_delete.
+        client = self.client()
+        self.assertEqual(self.post(client, "hide", operation_id="op-dv-hide").status_code, 200)
+
+        # Populate dream_vectors in settings.index and verify hide keeps physical row while get_embedding returns None.
+        with closing(sqlite3.connect(self.settings.index)) as ic:
+            ic.execute("PRAGMA journal_mode=DELETE")
+            ic.execute("PRAGMA synchronous=FULL")
+            ic.execute("CREATE TABLE IF NOT EXISTS dream_vectors(id TEXT PRIMARY KEY,stamp TEXT NOT NULL,vector_json TEXT NOT NULL)")
+            ic.execute("INSERT INTO dream_vectors VALUES ('dream_dv_aff','stamp_aff','[0.12345,0.67891]')")
+            ic.execute("INSERT INTO dream_vectors VALUES ('dream_dv_ok','stamp_ok','[0.98765,0.43210]')")
+            ic.commit()
+        dv = DreamVectors(self.settings)
+        self.assertIsNone(asyncio.run(dv.get_embedding("dream_dv_aff")))
+
+        # 2. Failure mid-transaction rolls back BOTH main DB and settings.index dream_vectors.
+        with closing(sqlite3.connect(self.settings.index)) as ic:
+            ic.execute("CREATE TRIGGER fail_dv_delete AFTER DELETE ON dream_vectors BEGIN SELECT RAISE(ABORT, 'inject_dv_fail'); END")
+            ic.commit()
+        failed = self.post(client, "privacy_delete", operation_id="op-dv-fail")
+        self.assertEqual(failed.status_code, 503)
+        with closing(sqlite3.connect(self.settings.index)) as ic:
+            self.assertIsNotNone(ic.execute("SELECT 1 FROM dream_vectors WHERE id='dream_dv_aff'").fetchone())
+            ic.execute("DROP TRIGGER fail_dv_delete")
+            ic.commit()
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertIsNotNone(store.conn.execute("SELECT 1 FROM raw_events WHERE id=?", (self.target,)).fetchone())
+
+        # 3. Clean privacy_delete atomically deletes target dream_vectors row, keeps unrelated row, leaves no vector residue.
+        ok = self.post(client, "privacy_delete", operation_id="op-dv-ok")
+        self.assertEqual(ok.status_code, 200, ok.text)
+        with closing(sqlite3.connect(self.settings.index)) as ic:
+            rows = {r[0]: r[1] for r in ic.execute("SELECT id, vector_json FROM dream_vectors").fetchall()}
+        self.assertNotIn("dream_dv_aff", rows)
+        self.assertEqual(rows.get("dream_dv_ok"), "[0.98765,0.43210]")
+        index_bytes = self.settings.index.read_bytes()
+        self.assertNotIn(b"stamp_aff", index_bytes)
+        self.assertNotIn(b"0.12345,0.67891", index_bytes)
+
+        # 4. Direct privacy_delete (without prior hide) removes dream_dv_direct ID and vector bytes completely.
+        self.setUp()
+        self.create_scene("scene_dv_direct", DERIVED, [(FIRST, "original", CANARY)])
+        with Store(self.settings.database) as store:
+            Dreams.save_record(store, {
+                "dream_id": "dream_dv_direct", "generated_at": "2026-10-02T09:00:00Z", "local_date": "2026-10-02",
+                "ai_name": "Serein", "surfaced": False, "source_bucket_ids": ["scene_dv_direct"], "recall_cues": ["aff cue"],
+            }, "direct dream body")
+        with closing(sqlite3.connect(self.settings.index)) as ic:
+            ic.execute("PRAGMA journal_mode=DELETE")
+            ic.execute("PRAGMA synchronous=FULL")
+            ic.execute("CREATE TABLE IF NOT EXISTS dream_vectors(id TEXT PRIMARY KEY,stamp TEXT NOT NULL,vector_json TEXT NOT NULL)")
+            ic.execute("INSERT INTO dream_vectors VALUES ('dream_dv_direct','stamp_direct','[0.55555,0.44444]')")
+            ic.commit()
+        c_dir = self.client()
+        self.assertEqual(self.post(c_dir, "privacy_delete", operation_id="op-dv-direct").status_code, 200)
+        with closing(sqlite3.connect(self.settings.index)) as ic:
+            self.assertEqual(ic.execute("SELECT id FROM dream_vectors WHERE id='dream_dv_direct'").fetchall(), [])
+        dir_bytes = self.settings.index.read_bytes()
+        self.assertNotIn(b"dream_dv_direct", dir_bytes)
+        self.assertNotIn(b"0.55555,0.44444", dir_bytes)
+
+        # 5. Also verify privacy_delete works cleanly when settings.index has NO dream_vectors table at all.
+        self.setUp()
+        c2 = self.client()
+        self.assertEqual(self.post(c2, "privacy_delete", operation_id="op-dv-notable").status_code, 200)
+
+    def test_personal_list_and_writes_exclude_inactive_documents(self):
+        from serein.core.personal import Personal
+        from serein.core.store import Conflict
+
+        for action in ("hide", "supersede"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.create_scene("scene_p_aff", DERIVED, [(FIRST, "original", CANARY)])
+                self.create_scene("scene_p_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+                pers = Personal(self.settings.database)
+                secret_note = f"secret-personal-note-{action}"
+                # Give affected records alphabetically earlier keys so limit=1 tests pre-limit filtering.
+                pers.save("annotation", "a_aff_note", {"content": secret_note, "author": "User", "role": "user", "createdAt": ""}, document_id="scene_p_aff")
+                pers.save("annotation", "z_ok_note", {"content": "active note", "author": "User", "role": "user", "createdAt": ""}, document_id="scene_p_ok")
+                pers.save("favorite", "scene_p_aff", {"favorite": True}, document_id="scene_p_aff")
+                pers.save("favorite", "scene_p_ok", {"favorite": True}, document_id="scene_p_ok")
+                # Global record with document_id=NULL.
+                pers.save("preference", "pref_global", {"subject": "user", "polarity": "like", "content": "tea", "reason": "likes tea", "keywords": ["tea"]}, document_id=None)
+
+                client = self.client()
+                self.assertEqual(self.post(client, action, operation_id=f"op-pers-{action}").status_code, 200)
+
+                # GET /api/personal: excludes inactive annotation/favorite before limit=1, keeps active & NULL-doc records.
+                ann = client.get("/api/personal?scope=annotation&limit=1", headers=AUTH)
+                self.assertEqual(ann.status_code, 200)
+                self.assertEqual([it["key"] for it in ann.json()["items"]], ["z_ok_note"])
+                self.assertNotIn(secret_note, ann.text)
+                self.assertNotIn("scene_p_aff", ann.text)
+
+                fav = client.get("/api/personal?scope=favorite&limit=1", headers=AUTH)
+                self.assertEqual(fav.status_code, 200)
+                self.assertEqual([it["document_id"] for it in fav.json()["items"]], ["scene_p_ok"])
+                self.assertNotIn("scene_p_aff", fav.text)
+
+                pref = client.get("/api/personal?scope=preference&limit=10", headers=AUTH)
+                self.assertEqual(pref.status_code, 200)
+                self.assertEqual([it["key"] for it in pref.json()["items"]], ["pref_global"])
+
+                # Creating or updating personal marks on inactive document fails with Conflict (409), zero mutation.
+                with Store(self.settings.database, read_only=True) as store:
+                    before = [dict(r) for r in store.conn.execute("SELECT * FROM personal_records ORDER BY scope,key")]
+                for payload in (
+                    {"scope": "annotation", "key": "new_note", "value": {"content": "x", "author": "U", "role": "user", "createdAt": ""}, "document_id": "scene_p_aff"},
+                    {"scope": "annotation", "key": "a_aff_note", "value": {"content": "edited", "author": "U", "role": "user", "createdAt": ""}, "document_id": "scene_p_aff", "expected_revision": 1},
+                    {"scope": "favorite", "key": "scene_p_aff", "value": {"favorite": False}, "document_id": "scene_p_aff", "expected_revision": 1},
+                ):
+                    r = client.post("/api/personal", json=payload, headers=AUTH)
+                    self.assertEqual(r.status_code, 409, r.text)
+                with Store(self.settings.database, read_only=True) as store:
+                    self.assertEqual([dict(r) for r in store.conn.execute("SELECT * FROM personal_records ORDER BY scope,key")], before)
+
+                # Explicit delete (cleanup) of existing personal record works without exposing doc body.
+                del_rec = pers.save("annotation", "a_aff_note", {"content": secret_note, "author": "User", "role": "user", "createdAt": ""},
+                                    document_id="scene_p_aff", expected_revision=1, deleted=True)
+                self.assertEqual(del_rec["value"], {})
+
+                # Active document writes still work normally.
+                ok_note = client.post("/api/personal", json={
+                    "scope": "annotation", "key": "ok_note_2",
+                    "value": {"content": "second active note", "author": "User", "role": "user", "createdAt": ""},
+                    "document_id": "scene_p_ok",
+                }, headers=AUTH)
+                self.assertEqual(ok_note.status_code, 200, ok_note.text)
+
+    def test_window_shadows_write_conflict_precedes_scene_validation(self):
+        from serein.compat.window_shadows import WindowShadows
+        from serein.core.store import Conflict
+
+        for action in ("hide", "supersede"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.create_scene("scene_wsc_aff", DERIVED, [(FIRST, "original", CANARY)])
+                self.create_scene("scene_wsc_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+                ws = WindowShadows(self.settings.database)
+                ws.write("w_aff", "Target", user_view="uv", recent_events=DERIVED, scene_ids=["scene_wsc_aff"])
+                ws.write("w_ok", "Active", user_view="ok", recent_events=UNAFFECTED, scene_ids=["scene_wsc_ok"])
+
+                client = self.client()
+                self.assertEqual(self.post(client, action, operation_id=f"op-wsc-{action}").status_code, 200)
+
+                with Store(self.settings.database, read_only=True) as store:
+                    before = [dict(r) for r in store.conn.execute("SELECT * FROM historical_works ORDER BY id")]
+
+                # Inactive shadow + old inactive scene_ids -> Conflict (not ValueError).
+                with self.assertRaises(Conflict):
+                    ws.write("w_aff", "Target", user_view="uv", recent_events=DERIVED, scene_ids=["scene_wsc_aff"], expected_revision=1)
+                # Inactive shadow + no scene_ids -> Conflict.
+                with self.assertRaises(Conflict):
+                    ws.write("w_aff", "Target", user_view="uv", recent_events="new", expected_revision=1)
+                # Active or new shadow + inactive scene_ids -> preserves ValueError.
+                with self.assertRaises(ValueError):
+                    ws.write("w_ok", "Active", user_view="ok2", recent_events=UNAFFECTED, scene_ids=["scene_wsc_aff"], expected_revision=1)
+                with self.assertRaises(ValueError):
+                    ws.write("w_new", "New", user_view="n", recent_events="e", scene_ids=["scene_wsc_aff"])
+
+                with Store(self.settings.database, read_only=True) as store:
+                    self.assertEqual([dict(r) for r in store.conn.execute("SELECT * FROM historical_works ORDER BY id")], before)
+
+                # Active shadow + valid scene_ids still succeeds.
+                saved = ws.write("w_ok", "Active v2", user_view="ok2", recent_events=UNAFFECTED, scene_ids=["scene_wsc_ok"], expected_revision=1)
+                self.assertEqual(saved["status"], "saved")
+                self.assertEqual(saved["revision"], 2)
+
+    def test_chat_features_delivered_preserves_morning_quota_for_inactive_or_missing_dream(self):
+        from datetime import datetime, timedelta, timezone
+        from serein import chat_features
+        from serein.compat.dreams import Dreams
+        from serein.deployment import read_settings, save_settings
+
+        for action in ("hide", "supersede"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.create_scene("scene_md_aff", DERIVED, [(FIRST, "original", CANARY)])
+                self.create_scene("scene_md_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+                now_utc = datetime(2026, 10, 2, 10, 0, 0, tzinfo=timezone.utc)
+                older_ts = (now_utc - timedelta(hours=3)).isoformat(timespec="seconds")
+                newer_ts = (now_utc - timedelta(hours=1)).isoformat(timespec="seconds")
+                with Store(self.settings.database) as store:
+                    Dreams.save_record(store, {
+                        "dream_id": "dream_md_aff", "generated_at": newer_ts, "local_date": "2026-10-02",
+                        "ai_name": "Serein", "surfaced": False, "source_bucket_ids": ["scene_md_aff"],
+                    }, "secret dream")
+                    Dreams.save_record(store, {
+                        "dream_id": "dream_md_ok", "generated_at": older_ts, "local_date": "2026-10-02",
+                        "ai_name": "Serein", "surfaced": False, "source_bucket_ids": ["scene_md_ok"],
+                    }, "active dream body")
+                save_settings(self.settings.database, {"features": {"dream_morning": True}})
+                client = self.client()
+                self.assertEqual(self.post(client, action, operation_id=f"op-md-{action}").status_code, 200)
+
+                # Inactive dream_id and nonexistent dream_id must NOT write dream_morning_day or log surfaced events.
+                for bad_id in ("dream_md_aff", "dream_does_not_exist"):
+                    chat_features.delivered(self.settings.database, "w-md", {
+                        "dream_morning_day": "2026-10-02", "dream_id": bad_id, "round": 1,
+                    })
+                    with Store(self.settings.database, read_only=True) as store:
+                        self.assertIsNone(store.conn.execute(
+                            "SELECT value_json FROM background_state WHERE name='dream_morning_day'"
+                        ).fetchone())
+                        self.assertEqual(store.conn.execute(
+                            "SELECT count(*) FROM historical_work_events WHERE event='surfaced'"
+                        ).fetchone()[0], 0)
+
+                # Same-day morning_dream still delivers the active dream, and delivered marks it + consumes day.
+                state = read_settings(self.settings.database)
+                text, rcpt = chat_features.morning_dream(self.settings.database, state, at=now_utc)
+                self.assertEqual(rcpt.get("dream_id"), "dream_md_ok")
+                self.assertIn("active dream body", text)
+                chat_features.delivered(self.settings.database, "w-md", {**rcpt, "round": 2})
+                with Store(self.settings.database, read_only=True) as store:
+                    self.assertEqual(json.loads(store.conn.execute(
+                        "SELECT value_json FROM background_state WHERE name='dream_morning_day'"
+                    ).fetchone()[0]), "2026-10-02")
+                    self.assertEqual(store.conn.execute(
+                        "SELECT count(*) FROM historical_work_events WHERE work_id='dream_md_ok' AND event='surfaced'"
+                    ).fetchone()[0], 1)
+
+                # Empty-candidate receipt (no dream_id) still records dream_morning_day for a new day.
+                chat_features.delivered(self.settings.database, "w-md", {
+                    "dream_morning_day": "2026-10-03", "round": 3,
+                })
+                with Store(self.settings.database, read_only=True) as store:
+                    self.assertEqual(json.loads(store.conn.execute(
+                        "SELECT value_json FROM background_state WHERE name='dream_morning_day'"
+                    ).fetchone()[0]), "2026-10-03")
+
+    def test_systematic_closures_block_inactive_edits_and_revision_inbox_leaks(self):
+        from serein.compat.narrative_review import review_revision
+        from serein.compat.narratives import Narratives, RevisionInbox, narrative_transaction
+        from serein.compat.revision_materials import read_materials
+        from serein.core.store import Conflict
+        from serein.core.writer import Writer
+
+        self.create_scene("scene_sys_aff", DERIVED, [(FIRST, "original", CANARY)])
+        self.create_scene("scene_sys_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+        ev_store = Events(self.settings.database)
+        ev_aff = ev_store.settle("sys-ev-aff", [{
+            "type": "event", "title": "Sys Aff Event", "body": DERIVED, "recallable": True,
+            "source_refs": [{"source_system": FIRST, "session_id": "window", "message_id": "original",
+                             "role": "user", "created_at": "2026-10-01T04:00:00Z",
+                             "content": CANARY, "binding_method": "archive_pipeline"}],
+        }])["items"][0]["item_id"]
+        with Store(self.settings.database) as store:
+            store.create("narr_sys_ok", "narrative", "Active Roll", "# Active Roll\n\n## 第一人称叙事\n\n" + UNAFFECTED,
+                         metadata={"legacy_registry": {"narrative_id": "narr_sys_ok", "title": "Active Roll",
+                                                       "arc_key": "arc:sys-ok", "revision": 1, "lifecycle": "active"}})
+            store.conn.execute(
+                "INSERT INTO narrative_proposals VALUES (?,?,?,?,?)",
+                ("rev_prop_aff", "serein-live", "narr_sys_ok", "pending", encode({
+                    "proposal_id": "rev_prop_aff", "narrative_id": "narr_sys_ok", "status": "pending",
+                    "proposal_kind": "revision_hint", "source_type": "event", "source_id": ev_aff,
+                    "source_event_ids": [ev_aff], "source_excerpt": DERIVED, "created_at": "2026-10-02T05:00:00Z",
+                })),
+            )
+            store.conn.execute(
+                "INSERT INTO narrative_proposals VALUES (?,?,?,?,?)",
+                ("rev_prop_ok", "serein-live", "narr_sys_ok", "pending", encode({
+                    "proposal_id": "rev_prop_ok", "narrative_id": "narr_sys_ok", "status": "pending",
+                    "proposal_kind": "revision_hint", "source_type": "scene", "source_id": "scene_sys_ok",
+                    "source_scene_ids": ["scene_sys_ok"], "source_excerpt": UNAFFECTED, "created_at": "2026-10-02T01:00:00Z",
+                })),
+            )
+
+        scene_before = Scenes(self.settings.database).read("scene_sys_aff")
+        client = self.client()
+        self.assertEqual(self.post(client, "hide", operation_id="op-sys-hide").status_code, 200)
+
+        # Writer & Scenes reject inactive edits/binds/unbinds.
+        with Writer(self.settings.database) as writer:
+            with self.assertRaises(Conflict):
+                writer.execute("op-w-edit", "save", {"kind": "scene", "document_id": "scene_sys_aff",
+                                                     "expected_revision": 1, "title": "X", "body_md": "Y"})
+            with self.assertRaises(Conflict):
+                writer.execute("op-w-state", "state", {"document_id": "scene_sys_aff",
+                                                       "expected_revision": 1, "lifecycle": "archived"})
+        self.assertEqual(Scenes(self.settings.database).edit("scene_sys_aff", scene_before["metadata"]["updated_at"], title="X")["status"], "not_found")
+        with self.assertRaises(ValueError):
+            Scenes(self.settings.database).bind("scene_sys_aff", [])
+
+        # RevisionInbox.list, read_materials, and review_revision hide/block proposals referencing inactive Event
+        # while retaining underlying row in narrative_proposals for hide.
+        inb_resp = client.get("/api/narrative-revision-inbox?status=pending&limit=1", headers=AUTH)
+        self.assertEqual(inb_resp.status_code, 200)
+        self.assertEqual([it["proposal_id"] for it in inb_resp.json()["items"]], ["rev_prop_ok"])
+        self.assertNotIn(DERIVED, inb_resp.text)
+        self.assertEqual(read_materials(self.settings.database, "rev_prop_aff")["status"], "not_found")
+        with narrative_transaction(self.settings.database, write=True) as rolls:
+            self.assertEqual(review_revision(rolls, "rev_prop_aff", action="dismiss")["status"], "not_found")
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertIsNotNone(store.conn.execute("SELECT 1 FROM narrative_proposals WHERE id='rev_prop_aff'").fetchone())
+
+        # FactEventStore write operations reject inactive Event.
+        with self.assertRaises(ValueError):
+            ev_store.set_status(ev_aff, "archived")
+        with self.assertRaises(ValueError):
+            ev_store.delete(ev_aff)
+        self.assertEqual(ev_store.mark_injected([ev_aff])["updated"], 0)

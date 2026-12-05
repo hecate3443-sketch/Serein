@@ -117,15 +117,15 @@ class WindowShadows:
         key = 'shadow:'+window_id
         scene_ids = list(dict.fromkeys(scene_ids or []))
         with Store(self.database) as store, store.transaction(immediate=True):
-            active_doc = active_document_clause(store.conn, 'id')
-            for scene in scene_ids:
-                if not store.conn.execute(f"SELECT 1 FROM documents WHERE id=? AND kind='scene' AND lifecycle='active' AND {active_doc}",(scene,)).fetchone():
-                    raise ValueError('Window shadow references an unavailable Scene')
             old = store.conn.execute("SELECT * FROM historical_works WHERE id=?",(key,)).fetchone()
             if store.conn.execute('SELECT 1 FROM deletions WHERE document_id=?',(key,)).fetchone():
                 raise Conflict('A deleted window shadow cannot be overwritten')
             if not is_document_active(store.conn, key):
                 raise Conflict('An inactive window shadow cannot be overwritten')
+            active_doc = active_document_clause(store.conn, 'id')
+            for scene in scene_ids:
+                if not store.conn.execute(f"SELECT 1 FROM documents WHERE id=? AND kind='scene' AND lifecycle='active' AND {active_doc}",(scene,)).fetchone():
+                    raise ValueError('Window shadow references an unavailable Scene')
             meta = json.loads(old['metadata_json']) if old else {}
             if old and old['title']==title and old['body_md']==content and meta.get('moment_bucket_ids_json')==encode(scene_ids) and meta.get('sections_json')==encode(sections if structured else {}):
                 return {'id':key,'window_id':window_id,'revision':old['revision'],'status':'unchanged','ordinary_recall':False}

@@ -90,6 +90,8 @@ def _purge_search(conn, schema, tables, deps, entity_keys):
                           ("passage_owners", "document_id"), ("documents", "id")):
         if table in tables:
             _delete(conn, schema, table, column, deps.documents)
+    if "dream_vectors" in tables and (deps.works or deps.documents):
+        _delete(conn, schema, "dream_vectors", "id", deps.works | deps.documents)
     if deps.documents:
         conn.execute(f"INSERT INTO {schema}.terms(terms) VALUES ('rebuild')")
         conn.execute(f"CREATE TABLE IF NOT EXISTS {schema}.{REMOVED_TABLE}(id TEXT PRIMARY KEY)")
