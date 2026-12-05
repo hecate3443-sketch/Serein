@@ -2,7 +2,7 @@
 import json
 import re
 
-from ..core.source_state import active_document_clause
+from ..core.source_state import active_document_clause, is_document_active
 from ..core.store import Store, Conflict, encode, digest, now
 
 WRITING_RULE = ('准备换窗时，由正在聊天的主模型写这一窗：我眼中的你、我眼中的自己、这一窗发生的事。'
@@ -124,6 +124,8 @@ class WindowShadows:
             old = store.conn.execute("SELECT * FROM historical_works WHERE id=?",(key,)).fetchone()
             if store.conn.execute('SELECT 1 FROM deletions WHERE document_id=?',(key,)).fetchone():
                 raise Conflict('A deleted window shadow cannot be overwritten')
+            if not is_document_active(store.conn, key):
+                raise Conflict('An inactive window shadow cannot be overwritten')
             meta = json.loads(old['metadata_json']) if old else {}
             if old and old['title']==title and old['body_md']==content and meta.get('moment_bucket_ids_json')==encode(scene_ids) and meta.get('sections_json')==encode(sections if structured else {}):
                 return {'id':key,'window_id':window_id,'revision':old['revision'],'status':'unchanged','ordinary_recall':False}
@@ -137,7 +139,8 @@ class WindowShadows:
                 "VALUES (?,'shadow',?,?,?,?,?,'authored','') ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,"
                 "title=excluded.title,body_md=excluded.body_md,body_sha256=excluded.body_sha256,metadata_json=excluded.metadata_json",
                 (key,revision,title,content,digest(content),encode(meta)))
-            if structured and latest_shadow(store)['id']==key:
+            latest = latest_shadow(store)
+            if structured and latest and latest['id']==key:
                 sync_introductions(store,sections)
         return {'id':key,'window_id':window_id,'revision':revision,'status':'saved','ordinary_recall':False}
 

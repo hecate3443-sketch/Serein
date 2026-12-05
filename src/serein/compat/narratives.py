@@ -276,7 +276,8 @@ class RevisionInbox(NarrativeRevisionInbox):
             refs = [(kind, str(key)) for kind in ('event', 'scene') for key in candidate.get(f'source_{kind}_ids') or []]
             if all((kind, key) not in bound and (kind != 'event' or not self.store.promoted_scene(key))
                    and (doc := self.store.read(key)) and
-                   doc['kind'] == kind and doc['lifecycle'] == 'active' for kind, key in refs):
+                   doc['kind'] == kind and doc['lifecycle'] == 'active'
+                   and is_document_active(self.store.conn, key) for kind, key in refs):
                 valid.append(candidate)
         return super().consider_new_roll_candidates(valid, model=model)
 

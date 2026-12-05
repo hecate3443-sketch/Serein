@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import closing
 
 from ..adapters.embedding import EmbeddingClient
+from ..core.source_state import active_document_clause
 from ..core.store import Store, digest, encode
 
 
@@ -34,7 +35,8 @@ class DreamVectors:
 
     async def get_embedding(self, key):
         with Store(self.settings.database,read_only=True) as store:
-            row=store.conn.execute("SELECT metadata_json FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions)",(key,)).fetchone()
+            active_work = active_document_clause(store.conn, 'id')
+            row=store.conn.execute(f"SELECT metadata_json FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work}",(key,)).fetchone()
         if not row:return None
         text='；'.join(json.loads(row[0]).get('recall_cues') or [])
         if not text:return None

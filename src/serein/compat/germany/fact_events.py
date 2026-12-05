@@ -652,12 +652,14 @@ class FactEventStore:
             return []
         self._init_db()
         with closing(self._connect()) as conn:
+            active_event = active_document_clause(conn, "events.item_id")
             rows = conn.execute(
-                """
+                f"""
                 SELECT links.event_id, links.event_fingerprint, links.linked_at
                 FROM fact_event_arc_links AS links
                 JOIN fact_events AS events ON events.item_id=links.event_id
                 WHERE links.arc_key=? AND events.item_type='event' AND events.status='active'
+                  AND {active_event}
                 ORDER BY events.source_ended_at ASC, links.event_id ASC
                 """,
                 (safe_key,),
@@ -676,12 +678,14 @@ class FactEventStore:
             return {}
         self._init_db()
         with closing(self._connect()) as conn:
+            active_event = active_document_clause(conn, "events.item_id")
             rows = conn.execute(
-                """
+                f"""
                 SELECT links.arc_key, COUNT(*) AS count
                 FROM fact_event_arc_links AS links
                 JOIN fact_events AS events ON events.item_id=links.event_id
                 WHERE events.item_type='event' AND events.status='active'
+                  AND {active_event}
                 GROUP BY links.arc_key
                 """
             ).fetchall()
@@ -1772,9 +1776,10 @@ class FactEventStore:
         groups: list[dict[str, Any]] = []
         skipped: list[dict[str, str]] = []
         with closing(self._connect()) as conn:
+            active_doc = active_document_clause(conn, "item_id")
             for item_id in ids:
                 current = conn.execute(
-                    "SELECT * FROM fact_events WHERE item_id=? AND item_type='fact'",
+                    f"SELECT * FROM fact_events WHERE item_id=? AND item_type='fact' AND {active_doc}",
                     (item_id,),
                 ).fetchone()
                 if current is None:
@@ -1784,10 +1789,10 @@ class FactEventStore:
                     skipped.append({"item_id": item_id, "reason": "meal_fact"})
                     continue
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM fact_events
                     WHERE item_type='fact' AND status='active' AND item_id<>?
-                      AND fact_type<>'meal'
+                      AND fact_type<>'meal' AND {active_doc}
                     ORDER BY
                         CASE WHEN fact_type<>'' AND fact_type=? THEN 0 ELSE 1 END,
                         CASE WHEN atomic_question<>'' AND atomic_question=? THEN 0 ELSE 1 END,
@@ -1939,9 +1944,12 @@ class FactEventStore:
         if safe_status != "all" and safe_status not in FACT_RELATION_STATUSES:
             raise ValueError("unsupported proposal status")
         safe_limit = max(1, min(500, int(limit or 100)))
-        where = "" if safe_status == "all" else " WHERE p.status=?"
         params: list[Any] = [] if safe_status == "all" else [safe_status]
         with closing(self._connect()) as conn:
+            clauses = [] if safe_status == "all" else ["p.status=?"]
+            clauses.append(active_document_clause(conn, "n.item_id"))
+            clauses.append(active_document_clause(conn, "c.item_id"))
+            where = " WHERE " + " AND ".join(clauses)
             rows = conn.execute(
                 f"""
                 SELECT p.*, n.body AS new_fact_body, c.body AS candidate_fact_body

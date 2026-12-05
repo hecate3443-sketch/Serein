@@ -55,7 +55,8 @@ def routes(settings, auth):
     def dreams(limit: int=Query(30,ge=1,le=100)):
         with Store(settings.database,read_only=True) as store:
             records={}
-            for row in store.conn.execute('SELECT * FROM historical_work_events ORDER BY origin,line_number'):
+            active_event_work = active_document_clause(store.conn, 'work_id')
+            for row in store.conn.execute(f'SELECT * FROM historical_work_events WHERE {active_event_work} ORDER BY origin,line_number'):
                 meta=json.loads(row['metadata_json']);key=row['work_id']
                 if not key:continue
                 record=records.setdefault(key,{'dream_id':key,'generated_at':meta.get('generated_at',''),

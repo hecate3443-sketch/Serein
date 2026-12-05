@@ -934,3 +934,246 @@ class SourceLifecycleTests(unittest.TestCase):
                                    raw_id=self.other, operation_id="shared-op-id").content, second.content)
         # Same source + same operation_id + different payload still returns 409.
         self.assertEqual(self.post(client, "privacy_delete", operation_id="shared-op-id").status_code, 409)
+
+    def _check_dreams_mcp_arcs_and_proposals_after_logical_action(self, action):
+        from datetime import datetime, timedelta, timezone
+        from serein import chat_features
+        from serein.compat.dreams import Dreams
+        from serein.compat.events import project_events
+        from serein.compat.germany.dream_engine import DreamRecord
+        from serein.compat.window_shadows import WindowShadows
+        from serein.compat.work_reads import read_works
+        from serein.deployment import read_settings, save_settings
+        from serein.extensions.optional import tools_for
+
+        secret_dream = "synthetic-hidden-dream-body-" + action
+        secret_shadow = "synthetic-hidden-shadow-body-" + action
+        active_dream = "synthetic-active-dream-body-" + action
+        active_shadow = "synthetic-active-shadow-body-" + action
+
+        self.ingest("independent-2", "second unrelated message", source="v4:elsewhere")
+        ev_store = Events(self.settings.database)
+        ev_aff = ev_store.settle(f"settle-gap-aff-{action}", [{
+            "type": "event", "title": "Affected Gap Event", "body": DERIVED, "recallable": True,
+            "source_refs": [{"source_system": FIRST, "session_id": "window", "message_id": "original",
+                             "role": "user", "created_at": "2026-10-01T04:00:00Z",
+                             "content": CANARY, "binding_method": "archive_pipeline"}],
+        }])["items"][0]["item_id"]
+        ev_ok_1 = ev_store.settle(f"settle-gap-ok1-{action}", [{
+            "type": "event", "title": "Active Gap Event 1", "body": UNAFFECTED, "recallable": True,
+            "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "independent",
+                             "role": "user", "created_at": "2026-10-01T05:00:00Z",
+                             "content": UNAFFECTED, "binding_method": "archive_pipeline"}],
+        }])["items"][0]["item_id"]
+        ev_ok_2 = ev_store.settle(f"settle-gap-ok2-{action}", [{
+            "type": "event", "title": "Active Gap Event 2", "body": "second active event body", "recallable": True,
+            "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "independent-2",
+                             "role": "user", "created_at": "2026-10-01T06:00:00Z",
+                             "content": "second unrelated message", "binding_method": "archive_pipeline"}],
+        }])["items"][0]["item_id"]
+
+        self.create_scene("scene_gap_aff", DERIVED, [(FIRST, "original", CANARY)])
+        self.create_scene("scene_gap_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+
+        now_utc = datetime(2026, 10, 2, 10, 0, 0, tzinfo=timezone.utc)
+        older_ts = (now_utc - timedelta(hours=3)).isoformat(timespec="seconds")
+        newer_ts = (now_utc - timedelta(hours=1)).isoformat(timespec="seconds")
+
+        with Store(self.settings.database) as store:
+            store.create("narr_gap_ok", "narrative", "Active Arc Roll", "# Active Arc Roll\n\n## 第一人称叙事\n\n" + UNAFFECTED,
+                         metadata={"legacy_registry": {"narrative_id": "narr_gap_ok", "title": "Active Arc Roll",
+                                                       "arc_key": "arc:gap-ok", "revision": 1, "lifecycle": "active"}})
+            store.conn.execute("INSERT INTO fact_event_arc_links VALUES (?,?,?,?)", ("arc:gap-ok", ev_aff, "fp-aff", newer_ts))
+            store.conn.execute("INSERT INTO fact_event_arc_links VALUES (?,?,?,?)", ("arc:gap-ok", ev_ok_1, "fp-ok1", older_ts))
+            project_events(store.conn)
+
+            # Inactive proposals have newer created_at than active proposal so limit=1 verifies pre-limit filtering.
+            store.conn.execute(
+                "INSERT INTO fact_relation_proposals(proposal_id,new_fact_id,candidate_fact_id,relation,confidence,reason,status,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("prop-aff-new", ev_aff, ev_ok_1, "update", 0.9, "aff new", "pending", newer_ts, newer_ts),
+            )
+            store.conn.execute(
+                "INSERT INTO fact_relation_proposals(proposal_id,new_fact_id,candidate_fact_id,relation,confidence,reason,status,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("prop-aff-cand", ev_ok_1, ev_aff, "update", 0.9, "aff cand", "pending", newer_ts, newer_ts),
+            )
+            store.conn.execute(
+                "INSERT INTO fact_relation_proposals(proposal_id,new_fact_id,candidate_fact_id,relation,confidence,reason,status,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("prop-active", ev_ok_1, ev_ok_2, "update", 0.85, "active pair", "pending", older_ts, older_ts),
+            )
+
+            dream_ok_meta = {"dream_id": "dream_gap_ok", "generated_at": older_ts, "local_date": older_ts[:10],
+                             "ai_name": "Serein", "surfaced": False, "source_bucket_ids": ["scene_gap_ok"]}
+            dream_aff_meta = {"dream_id": "dream_gap_aff", "generated_at": newer_ts, "local_date": newer_ts[:10],
+                              "ai_name": "Serein", "surfaced": False, "source_bucket_ids": ["scene_gap_aff"]}
+            Dreams.save_record(store, dream_ok_meta, active_dream)
+            Dreams.log_event(store, "generated", {"dream_id": "dream_gap_ok", "generated_at": older_ts,
+                                                  "local_date": older_ts[:10], "ai_name": "Serein"})
+            Dreams.save_record(store, dream_aff_meta, secret_dream)
+            Dreams.log_event(store, "generated", {"dream_id": "dream_gap_aff", "generated_at": newer_ts,
+                                                  "local_date": newer_ts[:10], "ai_name": "Serein"})
+
+        shadows = WindowShadows(self.settings.database)
+        shadows.write("w_gap_ok", "Active Shadow", user_view="active user view", self_view="active self view",
+                      recent_events=active_shadow, scene_ids=["scene_gap_ok"])
+        shadows.write("w_gap_aff", "Affected Shadow", user_view=secret_shadow, recent_events=secret_shadow,
+                      scene_ids=["scene_gap_aff"])
+        # Ensure w_gap_aff is strictly newer than w_gap_ok so position=1 tests filtering before LIMIT/OFFSET.
+        with Store(self.settings.database) as store:
+            store.conn.execute("UPDATE historical_works SET metadata_json=json_set(metadata_json,'$.created_at',?) WHERE id='shadow:w_gap_ok'", (older_ts,))
+            store.conn.execute("UPDATE historical_works SET metadata_json=json_set(metadata_json,'$.created_at',?) WHERE id='shadow:w_gap_aff'", (newer_ts,))
+
+        save_settings(self.settings.database, {
+            "features": {"window_shadows": True, "dream_read": True, "dream_morning": True},
+        })
+
+        client = self.client()
+        resp = self.post(client, action, operation_id=f"op-gap-{action}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        affected = resp.json()["affected_document_ids"]
+        self.assertIn("dream_gap_aff", affected)
+        self.assertIn("shadow:w_gap_aff", affected)
+        self.assertIn(ev_aff, affected)
+
+        # 1. GET /api/dreams & /api/dreams/{dream_id}: limit=1 returns active dream, excludes inactive event rows.
+        dreams_list = client.get("/api/dreams?limit=1", headers=AUTH)
+        self.assertEqual(dreams_list.status_code, 200, dreams_list.text)
+        self.assertEqual([r["dream_id"] for r in dreams_list.json()["records"]], ["dream_gap_ok"])
+        self.assertNotIn("dream_gap_aff", dreams_list.text)
+        self.assertEqual(client.get("/api/dreams/dream_gap_aff", headers=AUTH).status_code, 404)
+        dream_detail = client.get("/api/dreams/dream_gap_ok", headers=AUTH)
+        self.assertEqual(dream_detail.status_code, 200)
+        self.assertEqual(dream_detail.json()["body"], active_dream)
+
+        # 2. MCP read_works (window_shadow_read / dream_read): position=1 skips newer inactive works.
+        mcp_tools = tools_for(self.settings)
+        shadow_text = mcp_tools["window_shadow_read"](1)
+        self.assertIn(active_shadow, shadow_text)
+        self.assertNotIn(secret_shadow, shadow_text)
+        self.assertIn("status: not_found", read_works(self.settings.database, "shadow", 2))
+        dream_text = mcp_tools["dream_read"](1)
+        self.assertIn(active_dream, dream_text)
+        self.assertNotIn(secret_dream, dream_text)
+        self.assertIn("status: not_found", read_works(self.settings.database, "dream", 2))
+
+        # 3. chat_features.morning_dream & delivered: skips newer inactive dream, never marks inactive surfaced.
+        state = read_settings(self.settings.database)
+        md_text, md_receipt = chat_features.morning_dream(self.settings.database, state, at=now_utc)
+        self.assertEqual(md_receipt.get("dream_id"), "dream_gap_ok")
+        self.assertIn(active_dream, md_text)
+        self.assertNotIn(secret_dream, md_text)
+        chat_features.delivered(self.settings.database, "w-test",
+                                {"dream_morning_day": "2026-10-02", "dream_id": "dream_gap_aff", "round": 1})
+        with Store(self.settings.database, read_only=True) as store:
+            aff_meta = json.loads(store.conn.execute(
+                "SELECT metadata_json FROM historical_works WHERE id='dream_gap_aff'"
+            ).fetchone()[0])
+            self.assertFalse(aff_meta.get("surfaced"))
+            surfaced_ev = store.conn.execute(
+                "SELECT count(*) FROM historical_work_events WHERE work_id='dream_gap_aff' AND event='surfaced'"
+            ).fetchone()[0]
+            self.assertEqual(surfaced_ev, 0)
+
+        # 4. Dreams.list_records & claim_surface: excludes inactive dream and leaves zero side effects on claim.
+        dreams_engine = Dreams(self.settings)
+        listed = dreams_engine.list_records()
+        self.assertEqual([r.dream_id for r in listed], ["dream_gap_ok"])
+        stale_record = DreamRecord(dream_aff_meta, secret_dream, Path("dream_gap_aff"))
+        with Store(self.settings.database, read_only=True) as store:
+            ev_count_before = store.conn.execute("SELECT count(*) FROM historical_work_events").fetchone()[0]
+        claimed_inactive = dreams_engine.claim_surface(stale_record, retain=True)
+        self.assertEqual(claimed_inactive, {"status": "skipped", "reason": "record_missing"})
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertEqual(store.conn.execute("SELECT count(*) FROM historical_work_events").fetchone()[0], ev_count_before)
+            aff_meta = json.loads(store.conn.execute(
+                "SELECT metadata_json FROM historical_works WHERE id='dream_gap_aff'"
+            ).fetchone()[0])
+            self.assertFalse(aff_meta.get("surfaced"))
+        claimed_active = dreams_engine.claim_surface(listed[0], retain=True)
+        self.assertEqual(claimed_active["status"], "injected")
+        self.assertIn(active_dream, claimed_active["text"])
+
+        # 5. Arc links, link counts, /api/narrative-arcs/cards, and _read_narrative_memory.
+        self.assertEqual([l["event_id"] for l in ev_store.arc_event_links("arc:gap-ok")], [ev_ok_1])
+        self.assertEqual(ev_store.arc_event_link_counts().get("arc:gap-ok"), 1)
+        cards_resp = client.get("/api/narrative-arcs/cards", headers=AUTH)
+        self.assertEqual(cards_resp.status_code, 200, cards_resp.text)
+        ok_card = next(item for item in cards_resp.json()["items"] if item["arc_key"] == "arc:gap-ok")
+        self.assertEqual(ok_card["automatic_linked_event_count"], 1)
+        narr_read = client.post("/v1/tools/call", json={
+            "name": "read_memory", "arguments": {"memory_type": "narrative", "memory_id": "narr_gap_ok"},
+        }, headers=AUTH)
+        self.assertEqual(narr_read.status_code, 200, narr_read.text)
+        self.assertEqual(narr_read.json()["result"]["automatic_linked_event_ids"], [ev_ok_1])
+        self.assertNotIn(ev_aff, narr_read.text)
+
+        # 6. Relation proposals: excludes inactive on either side before LIMIT=1, preserves active-active.
+        props_resp = client.get("/api/fact-events/relation-proposals?status=pending&limit=1", headers=AUTH)
+        self.assertEqual(props_resp.status_code, 200, props_resp.text)
+        props = props_resp.json()["items"]
+        self.assertEqual([p["proposal_id"] for p in props], ["prop-active"])
+        self.assertNotIn(DERIVED, props_resp.text)
+        self.assertNotIn(ev_aff, props_resp.text)
+
+    def test_hide_and_supersede_exclude_dreams_mcp_reads_morning_dream_arcs_and_proposals(self):
+        for action in ("hide", "supersede"):
+            with self.subTest(action=action):
+                self.setUp()
+                self._check_dreams_mcp_arcs_and_proposals_after_logical_action(action)
+
+    def test_window_shadows_write_rejects_inactive_without_crash_or_mutation(self):
+        from serein.compat.window_shadows import WindowShadows
+        from serein.core.store import Conflict
+
+        # 1. Empty table -> create first shadow, edit active shadow, and preserve expected_revision conflict.
+        shadows = WindowShadows(self.settings.database)
+        first = shadows.write("w_first", "First Title", user_view="v1", recent_events="e1")
+        self.assertEqual(first["status"], "saved")
+        self.assertEqual(first["revision"], 1)
+        edited = shadows.write("w_first", "Second Title", user_view="v2", recent_events="e2", expected_revision=1)
+        self.assertEqual(edited["status"], "saved")
+        self.assertEqual(edited["revision"], 2)
+        with self.assertRaises(Conflict):
+            shadows.write("w_first", "Stale", user_view="v3", expected_revision=1)
+
+        # 2. Sole inactive shadow (no other active shadow) AND inactive shadow alongside an active shadow.
+        for action in ("hide", "supersede"):
+            for with_other_active in (False, True):
+                with self.subTest(action=action, with_other_active=with_other_active):
+                    self.setUp()
+                    self.create_scene("scene_ws_aff", DERIVED, [(FIRST, "original", CANARY)])
+                    ws = WindowShadows(self.settings.database)
+                    if with_other_active:
+                        self.create_scene("scene_ws_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+                        ws.write("w_active", "Active Shadow", user_view="keep", recent_events=UNAFFECTED,
+                                 scene_ids=["scene_ws_ok"])
+                    ws.write("w_target", "Target Shadow", user_view="orig view", recent_events=DERIVED,
+                             scene_ids=["scene_ws_aff"])
+
+                    client = self.client()
+                    self.assertEqual(self.post(client, action, operation_id=f"op-ws-{action}-{with_other_active}").status_code, 200)
+
+                    with Store(self.settings.database, read_only=True) as store:
+                        before_row = dict(store.conn.execute(
+                            "SELECT title,body_md,revision,metadata_json FROM historical_works WHERE id='shadow:w_target'"
+                        ).fetchone())
+                        before_events = store.conn.execute("SELECT count(*) FROM historical_work_events").fetchone()[0]
+
+                    with self.assertRaises(Conflict):
+                        ws.write("w_target", "Mutated Title", user_view="mutated view", expected_revision=1)
+
+                    with Store(self.settings.database, read_only=True) as store:
+                        after_row = dict(store.conn.execute(
+                            "SELECT title,body_md,revision,metadata_json FROM historical_works WHERE id='shadow:w_target'"
+                        ).fetchone())
+                        after_events = store.conn.execute("SELECT count(*) FROM historical_work_events").fetchone()[0]
+                    self.assertEqual(after_row, before_row)
+                    self.assertEqual(after_events, before_events)
+
+                    if with_other_active:
+                        ok_edit = ws.write("w_active", "Active Shadow v2", user_view="updated keep",
+                                           recent_events=UNAFFECTED, scene_ids=["scene_ws_ok"], expected_revision=1)
+                        self.assertEqual(ok_edit["status"], "saved")
+                        self.assertEqual(ok_edit["revision"], 2)
