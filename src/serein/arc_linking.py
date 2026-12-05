@@ -11,6 +11,7 @@ import re
 
 from .compat.events import project_events
 from .compat.narratives import Narratives
+from .core.source_state import active_document_clause, is_document_active
 from .core.store import Store, encode, now
 from .deployment import task_model
 
@@ -116,7 +117,7 @@ def _finish(database,row,candidates,decision):
                 or queued['event_fingerprint']!=row['event_fingerprint']):
             return {'status':'unchanged','event_id':row['event_id']}
         if (not fact or fact['item_type']!='event' or fact['status']!='active' or fact['fingerprint']!=row['event_fingerprint']
-                or not current or current['lifecycle']!='active'):
+                or not current or current['lifecycle']!='active' or not is_document_active(store.conn, row['event_id'])):
             decision={'action':'unassigned','arc_key':'','reason':'Event 已变化或不再有效'}
         else:
             store.conn.execute('DELETE FROM fact_event_arc_links WHERE event_id=? AND event_fingerprint!=?',
@@ -146,7 +147,8 @@ def _finish(database,row,candidates,decision):
 async def process(settings, *, invoke_model=None):
     initialize(settings.database)
     with Store(settings.database,read_only=True) as store:
-        row=store.conn.execute("SELECT * FROM pipeline_arc_links WHERE status='pending' ORDER BY created_at,event_id LIMIT 1").fetchone()
+        active_doc = active_document_clause(store.conn, 'event_id')
+        row=store.conn.execute(f"SELECT * FROM pipeline_arc_links WHERE status='pending' AND {active_doc} ORDER BY created_at,event_id LIMIT 1").fetchone()
         if not row:return {'status':'waiting','processed':0}
         event=store.read(row['event_id'])
         if not event:

@@ -27,6 +27,14 @@ class DreamVectors:
         if not self.enabled:return
         client=self.client()
         vectors=await asyncio.to_thread(client.documents,[text])
+        with Store(self.settings.database,read_only=True) as store:
+            active_work = active_document_clause(store.conn, 'id')
+            still_active = store.conn.execute(
+                f"SELECT 1 FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work}",
+                (key,),
+            ).fetchone()
+        if not still_active:
+            return
         with closing(sqlite3.connect(self.settings.index)) as conn:
             conn.execute('CREATE TABLE IF NOT EXISTS dream_vectors(id TEXT PRIMARY KEY,stamp TEXT NOT NULL,vector_json TEXT NOT NULL)')
             conn.execute('INSERT INTO dream_vectors VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp,vector_json=excluded.vector_json',

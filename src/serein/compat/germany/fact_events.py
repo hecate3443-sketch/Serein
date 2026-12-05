@@ -21,7 +21,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .evidence import normalize_evidence_ref
-from ...core.source_state import active_document_clause
+from ...core.source_state import active_document_clause, raw_lifecycle
 
 
 SCHEMA_VERSION = "fact-event-v1"
@@ -1146,14 +1146,20 @@ class FactEventStore:
 
         supersedes_id = item["supersedes_item_id"]
         if supersedes_id:
+            active_doc = active_document_clause(conn, "item_id")
             previous = conn.execute(
-                "SELECT item_type, status FROM fact_events WHERE item_id=?",
+                f"SELECT item_type, status FROM fact_events WHERE item_id=? AND {active_doc}",
                 (supersedes_id,),
             ).fetchone()
-            if previous is None:
+            if previous is None or str(previous["status"]) == "tombstoned":
                 return {"status": "rejected", "error": "supersedes item not found"}
             if str(previous["item_type"]) != item["item_type"]:
                 return {"status": "rejected", "error": "supersedes item type mismatch"}
+        if any(
+            raw_lifecycle(conn, ref["source_system"], ref["message_id"]) != "active"
+            for ref in item["source_refs"]
+        ):
+            return {"status": "rejected", "error": "source is unavailable"}
 
         conn.execute(
             """
@@ -1502,6 +1508,18 @@ class FactEventStore:
         if candidate["fingerprint"] == str(current["fingerprint"]):
             now = _now()
             with closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                active_doc = active_document_clause(conn, "item_id")
+                row = conn.execute(
+                    f"SELECT status FROM fact_events WHERE item_id=? AND {active_doc}",
+                    (str(current["item_id"]),),
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise ValueError("item not found")
+                if str(row["status"]) not in {"active", "archived"}:
+                    conn.rollback()
+                    raise ValueError("only active or archived items may be revised")
                 conn.execute(
                     """
                     UPDATE fact_events
@@ -2015,8 +2033,9 @@ class FactEventStore:
         archived: list[str] = []
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            active_doc = active_document_clause(conn, "item_id")
             rows = conn.execute(
-                "SELECT item_id FROM fact_events WHERE item_type='event' AND status='active'"
+                f"SELECT item_id FROM fact_events WHERE item_type='event' AND status='active' AND {active_doc}"
             ).fetchall()
             for row in rows:
                 item_id = str(row["item_id"])

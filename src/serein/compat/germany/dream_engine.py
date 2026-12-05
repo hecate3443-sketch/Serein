@@ -524,6 +524,8 @@ class DreamEngine:
         generated_at = now_local.astimezone(timezone.utc).isoformat(timespec='seconds')
         metadata = {'dream_id': dream_id, 'generated_at': generated_at, 'local_date': date_key, 'ai_name': self.identity.get('ai_name') or 'AI', 'dream_model': self.model, 'core_affect': core_affect, 'recall_cues': recall_cues, 'source_bucket_ids': source_ids, 'material_count': len(materials), 'surfaced': False, 'surfaced_at': None}
         record = self._write_record(metadata, dream_text)
+        if record is None:
+            return {'status': 'skipped', 'reason': 'source_lifecycle_inactive', 'date': date_key}
         self._log_event('generated', {'dream_id': dream_id, 'generated_at': generated_at, 'local_date': date_key, 'ai_name': self.identity.get('ai_name') or 'AI'})
         if embedding_engine is not None and getattr(embedding_engine, 'enabled', False):
             try:

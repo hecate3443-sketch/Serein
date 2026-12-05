@@ -1754,3 +1754,325 @@ class SourceLifecycleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ev_store.delete(ev_aff)
         self.assertEqual(ev_store.mark_injected([ev_aff])["updated"], 0)
+
+    def test_link_scene_and_replace_for_anchor_block_concurrent_hide_supersede_and_privacy_delete(self):
+        import asyncio
+        from serein.compat.background import SceneReader, germany_config
+        from serein.compat.germany.scene_linker import SceneEdgeProposalStore, SceneLinker
+
+        for action in ("hide", "supersede", "privacy_delete"):
+            with self.subTest(action=action):
+                self.setUp()
+                secret_quote = f"Unique verbatim {action} secret {DERIVED}"
+                other_quote = f"Unique verbatim active quote {UNAFFECTED}"
+                with Store(self.settings.database) as store:
+                    for key, body, originals in (
+                        ("scene_race_a", secret_quote, [(FIRST, "original", CANARY)]),
+                        ("scene_race_b", other_quote, [("v4:elsewhere", "independent", UNAFFECTED)]),
+                        ("scene_race_c", "Third active scene quote for baseline.", [("v4:elsewhere", "independent", UNAFFECTED)]),
+                    ):
+                        store.create(key, "scene", body[:40], body, metadata={
+                            "object_kind": "scene", "memory_value_source": "authored_scene",
+                            "scene_cues": [body[:40]], "date": "2026-10-01",
+                        })
+                        for source, event, text in originals:
+                            sid = store.add_source(encode([source, "window", event]), text,
+                                                   metadata={"source_system": source, "message_id": event})
+                            store.bind(key, sid, metadata={"snapshot": text})
+
+                cfg = germany_config(self.settings)
+                cfg["scene_linker"] = {"enabled": True, "auto_enabled": True, "models": [{"name": "fake", "model": "fake"}]}
+                pstore = SceneEdgeProposalStore(cfg)
+                reader = SceneReader(self.settings.database)
+                sc_map = {s["id"]: s for s in asyncio.run(reader.list_all(include_archive=True))}
+
+                # Seed an existing automatic pending proposal on anchor scene_race_a to verify it is NOT superseded on reject.
+                existing_rows = pstore.replace_for_anchor(
+                    sc_map["scene_race_a"],
+                    {"scene_race_c": sc_map["scene_race_c"]},
+                    [{
+                        "candidate_scene_id": "scene_race_c",
+                        "source_scene_id": "scene_race_a",
+                        "target_scene_id": "scene_race_c",
+                        "relation_type": "continues",
+                        "directionality": "directed",
+                        "confidence": 0.85,
+                        "reason": "Seed automatic proposal",
+                        "source_evidence": secret_quote,
+                        "target_evidence": "Third active scene quote for baseline.",
+                    }],
+                    model="fake",
+                )
+                self.assertEqual(len(existing_rows), 1)
+                seed_proposal_id = existing_rows[0]["proposal_id"]
+
+                linker = SceneLinker(cfg, clients={"fake": object()})
+                client = self.client()
+                receipt_box = []
+
+                async def fake_provider(_provider, _payload):
+                    # Lifecycle mutation commits while link_scene is awaiting the provider.
+                    resp = self.post(client, action, operation_id=f"op-race-{action}")
+                    self.assertEqual(resp.status_code, 200)
+                    receipt_box.append(resp.json())
+                    return {
+                        "edges": [{
+                            "candidate_scene_id": "scene_race_b",
+                            "relation_type": "continues",
+                            "orientation": "new_to_candidate",
+                            "confidence": 0.93,
+                            "reason": f"Causal quote {action}",
+                            "new_scene_evidence": secret_quote,
+                            "candidate_scene_evidence": other_quote,
+                        }]
+                    }
+
+                with patch.object(linker, "_call_provider", side_effect=fake_provider):
+                    res = asyncio.run(linker.link_scene("scene_race_a", reader))
+
+                self.assertEqual(res["status"], "skipped")
+                self.assertEqual(res["reason"], "scene_lifecycle_inactive")
+                self.assertEqual(res["proposal_count"], 0)
+                self.assertEqual(res["proposal_ids"], [])
+
+                with closing(sqlite3.connect(self.settings.database)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    rows = conn.execute("SELECT proposal_id, status, target_scene_id FROM scene_edge_proposals").fetchall()
+                    proj = conn.execute("SELECT id, status, target_scene_id FROM scene_proposals").fetchall()
+
+                if action == "privacy_delete":
+                    self.assertEqual(rows, [])
+                    self.assertEqual(proj, [])
+                    self.assertNotIn(DERIVED.encode(), self.settings.database.read_bytes())
+                    self.assertNotIn(CANARY.encode(), self.settings.database.read_bytes())
+                    backup = client.get("/v1/export/backup", headers=AUTH)
+                    self.assertEqual(backup.status_code, 200)
+                    self.assertNotIn(DERIVED.encode(), backup.content)
+                    self.assertTrue(receipt_box[0]["tombstone_id"].startswith("tombstone_"))
+                else:
+                    # Hide/supersede: old seed proposal stays pending, and NO new proposal for scene_race_b was created.
+                    self.assertEqual([(r["proposal_id"], r["status"], r["target_scene_id"]) for r in rows],
+                                     [(seed_proposal_id, "pending", "scene_race_c")])
+                    self.assertEqual([(r["id"], r["status"], r["target_scene_id"]) for r in proj],
+                                     [(seed_proposal_id, "pending", "scene_race_c")])
+
+                # Active-active link_scene still works normally.
+                async def active_provider(_provider, _payload):
+                    return {
+                        "edges": [{
+                            "candidate_scene_id": "scene_race_c",
+                            "relation_type": "continues",
+                            "orientation": "new_to_candidate",
+                            "confidence": 0.9,
+                            "reason": "Active link works",
+                            "new_scene_evidence": other_quote,
+                            "candidate_scene_evidence": "Third active scene quote for baseline.",
+                        }]
+                    }
+
+                with patch.object(linker, "_call_provider", side_effect=active_provider):
+                    ok_res = asyncio.run(linker.link_scene("scene_race_b", reader))
+                self.assertEqual(ok_res["status"], "proposed")
+                self.assertEqual(ok_res["proposal_count"], 1)
+
+    def test_scene_job_failures_retry_and_worker_exclude_inactive_scenes(self):
+        import asyncio
+        from serein.compat.background import germany_config
+        from serein.compat.germany.scene_linker import SceneLinker
+        from serein.compat.jobs import retry_scene_job, scene_job_failures, update_scene_jobs
+
+        self.create_scene("scene_job_hid", f"Title Hidden {DERIVED}", [(FIRST, "original", CANARY)])
+        self.create_scene("scene_job_act", f"Title Active {UNAFFECTED}", [("v4:elsewhere", "independent", UNAFFECTED)])
+
+        # Mark both scenes as failed relation jobs (triggers already populated scene_jobs).
+        with Store(self.settings.database) as store, store.transaction(immediate=True):
+            for sid, att in (("scene_job_hid", "att-hid"), ("scene_job_act", "att-act")):
+                seq = store.conn.execute("SELECT MAX(sequence) FROM scene_jobs WHERE scene_id=?", (sid,)).fetchone()[0]
+                store.conn.execute(
+                    "INSERT INTO background_state VALUES (?,?)",
+                    ("scene-job:" + sid, encode({
+                        "scene_id": sid, "through_sequence": seq, "attempt_id": att,
+                        "status": "failed", "error": "synthetic failure",
+                    })),
+                )
+
+        client = self.client()
+        self.assertEqual(self.post(client, "hide", operation_id="op-job-hide").status_code, 200)
+
+        # failed_jobs on both default and status=error excludes hidden Scene and returns active Scene.
+        self.assertEqual([j["scene_id"] for j in scene_job_failures(self.settings)], ["scene_job_act"])
+        for url in ("/api/scene-edge-proposals", "/api/scene-edge-proposals?status=error"):
+            resp = client.get(url, headers=AUTH)
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn(DERIVED, resp.text)
+            self.assertNotIn("scene_job_hid", resp.text)
+            self.assertEqual([j["scene_id"] for j in resp.json()["failed_jobs"]], ["scene_job_act"])
+
+        # retry_scene_job rejects inactive Scene without mutating background_state.
+        with Store(self.settings.database, read_only=True) as store:
+            before = store.conn.execute("SELECT value_json FROM background_state WHERE name='scene-job:scene_job_hid'").fetchone()[0]
+        retry_bad = retry_scene_job(self.settings, "scene_job_hid", "att-hid")
+        self.assertEqual(retry_bad["status"], "conflict")
+        with Store(self.settings.database, read_only=True) as store:
+            after = store.conn.execute("SELECT value_json FROM background_state WHERE name='scene-job:scene_job_hid'").fetchone()[0]
+        self.assertEqual(before, after)
+
+        # Enqueue a fresh sequence on hidden Scene and verify worker skips it without calling provider.
+        with Store(self.settings.database) as store, store.transaction(immediate=True):
+            store.conn.execute("INSERT INTO scene_jobs(scene_id) VALUES ('scene_job_hid')")
+        self.assertEqual(retry_scene_job(self.settings, "scene_job_act", "att-act")["status"], "queued")
+
+        cfg = germany_config(self.settings)
+        cfg["scene_linker"] = {"enabled": True, "auto_enabled": True}
+        linker = SceneLinker(cfg)
+        called = []
+
+        async def fake_link(scene_id, *_args):
+            called.append(scene_id)
+            return {"status": "no_edges"}
+
+        with patch.object(linker, "link_scene", side_effect=fake_link):
+            asyncio.run(update_scene_jobs(self.settings, linker))
+        self.assertEqual(called, ["scene_job_act"])
+
+        # privacy_delete still removes scene_jobs and background_state for the hidden Scene.
+        self.assertEqual(self.post(client, "privacy_delete", operation_id="op-job-pd").status_code, 200)
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertIsNone(store.conn.execute("SELECT 1 FROM scene_jobs WHERE scene_id='scene_job_hid'").fetchone())
+            self.assertIsNone(store.conn.execute("SELECT 1 FROM background_state WHERE name='scene-job:scene_job_hid'").fetchone())
+
+    def test_scout_apply_arc_candidates_blocks_inactive_sources(self):
+        from serein.compat.scout import Scout
+
+        self.create_scene("scene_sc_hid", DERIVED, [(FIRST, "original", CANARY)])
+        self.create_scene("scene_sc_ok1", "Active scout scene one", [("v4:elsewhere", "independent", UNAFFECTED)])
+        self.create_scene("scene_sc_ok2", "Active scout scene two", [("v4:elsewhere", "independent", UNAFFECTED)])
+
+        client = self.client()
+        self.assertEqual(self.post(client, "hide", operation_id="op-sc-hide").status_code, 200)
+
+        scout = Scout(self.settings)
+        changes = scout.apply_arc_candidates(
+            [
+                {"title": "BlockedArc", "reason": DERIVED, "source_scene_ids": ["scene_sc_hid", "scene_sc_ok1"], "source_event_ids": [], "source_diary_ids": []},
+                {"title": "AllowedArc", "reason": "Active pair", "source_scene_ids": ["scene_sc_ok1", "scene_sc_ok2"], "source_event_ids": [], "source_diary_ids": []},
+            ],
+            model="test-scout",
+        )
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["material_ids"]["scene"], ["scene_sc_ok1", "scene_sc_ok2"])
+
+        rolls_resp = client.get("/api/narrative-rolls", headers=AUTH)
+        self.assertEqual(rolls_resp.status_code, 200)
+        titles = [item["title"] for item in rolls_resp.json()["items"]]
+        self.assertEqual(titles, ["AllowedArc"])
+        self.assertNotIn("BlockedArc", rolls_resp.text)
+        self.assertNotIn(DERIVED, rolls_resp.text)
+
+    def test_fact_event_write_many_rejects_inactive_supersedes_for_facts_and_events(self):
+        ev_store = Events(self.settings.database)
+        ref_target = {
+            "source_system": FIRST, "session_id": "window", "message_id": "original",
+            "role": "user", "created_at": "2026-10-01T04:00:00Z",
+            "content": CANARY, "binding_method": "archive_pipeline",
+        }
+        ref_other = {
+            "source_system": "v4:elsewhere", "session_id": "window", "message_id": "independent",
+            "role": "user", "created_at": "2026-10-01T05:00:00Z",
+            "content": UNAFFECTED, "binding_method": "archive_pipeline",
+        }
+        ref_repl = {
+            "source_system": FIRST, "session_id": "window", "message_id": "replacement",
+            "role": "user", "created_at": "2026-10-01T06:00:00Z",
+            "content": "The replacement stays available.", "binding_method": "archive_pipeline",
+        }
+        seeded = ev_store.write_many([
+            {"type": "fact", "body": f"Fact hidden {DERIVED}", "source_refs": [ref_target]},
+            {"type": "event", "title": "EvHidden", "body": f"Event hidden {DERIVED}", "source_refs": [ref_target]},
+            {"type": "fact", "body": f"Fact active {UNAFFECTED}", "source_refs": [ref_other]},
+        ])
+        fact_hid, ev_hid, fact_act = [i["item_id"] for i in seeded["items"]]
+
+        client = self.client()
+        self.assertEqual(self.post(client, "hide", operation_id="op-fe-hide").status_code, 200)
+
+        # Mixed batch: inactive Fact & Event supersedes + hidden source_ref are rejected, while active Fact supersede succeeds.
+        resp = client.post(
+            "/api/fact-events/batch",
+            headers=AUTH,
+            json={
+                "items": [
+                    {"type": "fact", "body": "Try supersede hidden fact", "supersedes_item_id": fact_hid, "source_refs": [ref_repl]},
+                    {"type": "event", "title": "TryEv", "body": "Try supersede hidden event", "supersedes_item_id": ev_hid, "source_refs": [ref_repl]},
+                    {"type": "fact", "body": "Try bind hidden raw", "source_refs": [ref_target]},
+                    {"type": "fact", "body": "Valid supersede active fact", "supersedes_item_id": fact_act, "source_refs": [ref_repl]},
+                ]
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["inserted"], 1)
+        self.assertEqual(data["rejected"], 3)
+        self.assertEqual(data["items"][0]["status"], "rejected")
+        self.assertEqual(data["items"][1]["status"], "rejected")
+        self.assertEqual(data["items"][2]["status"], "rejected")
+        self.assertEqual(data["items"][3]["status"], "inserted")
+
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertEqual(store.conn.execute("SELECT status FROM fact_events WHERE item_id=?", (fact_hid,)).fetchone()[0], "active")
+            self.assertEqual(store.conn.execute("SELECT status FROM fact_events WHERE item_id=?", (ev_hid,)).fetchone()[0], "active")
+            self.assertEqual(store.conn.execute("SELECT status FROM fact_events WHERE item_id=?", (fact_act,)).fetchone()[0], "superseded")
+
+    def test_async_dream_generation_and_tagging_recheck_lifecycle(self):
+        import asyncio
+        from datetime import datetime, timedelta, timezone
+        from serein.compat.background import DreamMaterialReader
+        from serein.compat.dreams import Dreams
+        from serein.import_tagging import tag_one
+
+        self.create_scene("scene_dr_race", DERIVED, [(FIRST, "original", CANARY)])
+        self.create_scene("scene_dr_ok", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+
+        # 1. Dream generation: source Scene becomes privacy-deleted while _call_dream_model is awaiting.
+        dreams = Dreams(self.settings)
+        dreams.enabled = True
+        dreams.client = object()
+        dreams.min_material_count = 1
+        client = self.client()
+
+        async def fake_dream_model(_payload):
+            self.assertEqual(self.post(client, "privacy_delete", operation_id="op-dr-race").status_code, 200)
+            return f"Dream referencing {DERIVED}"
+
+        with patch.object(dreams, "_call_dream_model", side_effect=fake_dream_model):
+            dr_res = asyncio.run(dreams.generate(
+                DreamMaterialReader(self.settings.database),
+                now=datetime.now(timezone.utc) + timedelta(minutes=1),
+                force=True,
+            ))
+        self.assertEqual(dr_res["status"], "skipped")
+        self.assertEqual(dr_res["reason"], "source_lifecycle_inactive")
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertEqual(store.conn.execute("SELECT count(*) FROM historical_works WHERE kind='dream'").fetchone()[0], 0)
+            self.assertEqual(store.conn.execute("SELECT count(*) FROM historical_work_events WHERE event='generated'").fetchone()[0], 0)
+
+        # 2. Background import_tagging: hides doc before commit -> must not revise hidden document.
+        self.create_scene("scene_tag_race", "Tagging body", [("v4:elsewhere", "independent", UNAFFECTED)])
+        with Store(self.settings.database) as store:
+            rev_before = store.read("scene_tag_race")["revision"]
+            from serein.tagging_entities import snapshot
+            _, stamp = snapshot(store, store.read("scene_tag_race"))
+        job = {"document_id": "scene_tag_race", "body_hash": stamp, "attempts": 0}
+
+        async def fake_complete(_model, _req):
+            # Mark scene_tag_race inactive while tagging model call is in flight.
+            self.assertEqual(self.post(client, "hide", operation_id="op-tag-hide",
+                                       source="v4:elsewhere", source_event_id="independent", raw_id=self.other).status_code, 200)
+            return {"choices": [{"message": {"content": '{"domain":"general","entities":[]}'}}]}
+
+        with patch("serein.import_tagging.task_model", return_value={"model": "fake"}), \
+             patch("serein.model_runtime.complete", side_effect=fake_complete):
+            asyncio.run(tag_one(self.settings.database, job))
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertEqual(store.read("scene_tag_race")["revision"], rev_before)
+

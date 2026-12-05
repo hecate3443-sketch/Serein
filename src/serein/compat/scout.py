@@ -12,6 +12,7 @@ from .germany.narrative_scan import NarrativeScout
 from .germany.narrative_http import NarrativeHTTP
 from .narrative_cleanup import cleanup_retired_bindings
 from ..core.notebook import resolve_entry
+from ..core.source_state import is_document_active
 from ..core.store import Store
 
 
@@ -95,7 +96,9 @@ class Scout(NarrativeScout):
                         key = int(raw) if kind == 'diary' else str(raw)
                         document = rolls.store.read(str(key)) if kind != 'diary' else None
                         available = (resolve_entry(rolls.store, key, kind='diary')['resolution'] == 'active'
-                                     if kind == 'diary' else bool(document and document['kind'] == kind and document['lifecycle'] == 'active'))
+                                     if kind == 'diary' else bool(document and document['kind'] == kind
+                                                                  and document['lifecycle'] == 'active'
+                                                                  and is_document_active(rolls.store.conn, str(key))))
                         if not available:
                             valid = False
                             break
@@ -109,6 +112,8 @@ class Scout(NarrativeScout):
                     continue
                 target = str(candidate.get('target_narrative_id') or '')
                 if target:
+                    if not is_document_active(rolls.store.conn, target):
+                        continue
                     result = rolls.append_materials_without_body(target,
                         {f'{kind}_ids': values for kind, values in ids.items()}, model=model)
                     if result.get('status') == 'updated':
@@ -119,6 +124,8 @@ class Scout(NarrativeScout):
                 material_keys = sorted(f'{kind}:{key}' for kind, values in ids.items() for key in values)
                 stamp = hashlib.sha256('\n'.join(material_keys).encode()).hexdigest()[:24]
                 narrative_id = 'narrative_auto_' + stamp
+                if not is_document_active(rolls.store.conn, narrative_id):
+                    continue
                 title = str(candidate.get('title') or '').strip()[:16]
                 if not title:
                     continue
