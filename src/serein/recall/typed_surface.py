@@ -26,6 +26,7 @@ from .person_references import resolve_person_references
 from .reranker_input import memory_document
 from .legacy_indexes import lexical_index, cue_index
 from .germany.memory_recall.fact_event_lexical_shadow import _source_hash as lexical_hash
+from ..core.source_state import inactive_document_ids
 from ..deployment import read_from_store
 
 
@@ -84,6 +85,7 @@ class Snapshot:
         indexed = {row['id']: dict(row) for row in search.conn.execute(
             "SELECT * FROM documents WHERE kind IN ('scene','event')")}
         canonical = search.reader.store.conn
+        inactive = inactive_document_ids(canonical)
         current_rows = canonical.execute(
             "SELECT d.*,r.number AS body_revision,r.title,r.body_md,r.body_sha256,r.metadata_json "
             "FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision "
@@ -100,7 +102,7 @@ class Snapshot:
         source_scenes = {}
         for document_id, sources in source_sets.items():
             doc = documents.get(document_id)
-            if not doc or doc['kind'] != 'scene' or doc['lifecycle'] != 'active':
+            if not doc or document_id in inactive or doc['kind'] != 'scene' or doc['lifecycle'] != 'active':
                 continue
             for source_id in sources:
                 source_scenes.setdefault(source_id, set()).add(document_id)
@@ -118,6 +120,9 @@ class Snapshot:
                 covered.add(document_id)
         stamps = {}
         for document_id, indexed_row in indexed.items():
+            if document_id in inactive:
+                self.suppressed['source_lifecycle_excluded'] += 1
+                continue
             doc = documents.get(document_id)
             if not doc:
                 self.suppressed['missing_or_deleted'] += 1
@@ -259,11 +264,14 @@ class Snapshot:
 def scope_members(reader):
     """Read active Arc membership in batches without materializing every object."""
     conn=reader.store.conn
+    inactive=inactive_document_ids(conn)
     narratives={}
     for row in conn.execute(
         "SELECT d.id,d.revision,r.metadata_json FROM documents d JOIN revisions r "
         "ON r.document_id=d.id AND r.number=d.revision "
         "WHERE d.kind='narrative' AND d.lifecycle='active'"):
+        if row['id'] in inactive:
+            continue
         meta=json.loads(row['metadata_json'])
         arc_key=str((meta.get('legacy_registry') or meta).get('arc_key') or '')
         if arc_key:
@@ -286,7 +294,8 @@ def scope_members(reader):
             key=(document_id,'event',row['event_id'])
             dispositions.setdefault(key,set()).add('appended')
     active={(row['kind'],row['id']) for row in conn.execute(
-        "SELECT kind,id FROM documents WHERE kind IN ('event','scene') AND lifecycle!='deleted'")}
+        "SELECT kind,id FROM documents WHERE kind IN ('event','scene') AND lifecycle!='deleted'")
+        if row['id'] not in inactive}
     for (document_id,kind,target_id),values in dispositions.items():
         if 'excluded' not in values and values.intersection({'linked','appended'}) and (kind,target_id) in active:
             members[narratives[document_id]['arc_key']].add((kind,target_id))

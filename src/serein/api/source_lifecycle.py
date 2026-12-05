@@ -8,7 +8,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
-from ..core.store import digest
+from ..core.store import digest, encode
 from ..source_lifecycle import LifecycleError, parse_request, record
 
 
@@ -32,7 +32,7 @@ def routes(settings, auth):
             raise HTTPException(error.status, error.reason) from None
 
         start = time.monotonic()
-        short_id = digest(command["operation_id"])[:12]
+        short_id = digest(encode([command["source"], command["operation_id"]]))[:12]
         affected = 0
         outcome = "cleanup_unavailable"
         try:

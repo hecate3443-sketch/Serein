@@ -3,8 +3,9 @@
 from contextlib import ExitStack
 import json
 import re
+import sqlite3
 
-from .core.source_state import raw_lifecycle
+from .core.source_state import ensure_tombstone_trigger, raw_lifecycle
 from .core.store import Store, digest, encode, now
 from .extensions.pipeline_config import pipeline_lock
 from .source_dependencies import Dependencies
@@ -90,16 +91,47 @@ def _receipt(conn, key, fingerprint):
     return existing["receipt_json"]
 
 
+_RESTORABLE_JOURNAL_MODES = {"wal", "truncate", "persist", "memory", "off"}
+
+
 def _prepare_privacy_store(store):
     from .recall.lifecycle import close_monitors
-    close_monitors(store.path)
     conn = store.conn
+    previous = str(conn.execute("PRAGMA main.journal_mode").fetchone()[0]).lower()
+    close_monitors(store.path)
     # A persistent rollback journal could keep the old pages live. A WAL
     # also lacks a crash-atomic commit with attached SQLite databases.
-    if conn.execute("PRAGMA main.journal_mode=DELETE").fetchone()[0] != "delete":
+    if previous != "delete" and str(conn.execute("PRAGMA main.journal_mode=DELETE").fetchone()[0]).lower() != "delete":
         raise LifecycleError(503, "cleanup_unavailable")
     conn.execute("PRAGMA main.synchronous=FULL")
     conn.execute("PRAGMA main.secure_delete=ON")
+    return previous
+
+
+def _restore_journal_mode(conn, previous):
+    if previous not in _RESTORABLE_JOURNAL_MODES or conn.in_transaction:
+        return
+    try:
+        conn.execute(f"PRAGMA main.journal_mode={previous.upper()}")
+    except sqlite3.Error:
+        pass
+
+
+def _precheck_privacy_delete(store, settings, identity):
+    conn = store.conn
+    raw = _raw_row(conn, identity)
+    if raw is None:
+        raise LifecycleError(404, "target_not_found")
+    if settings.source.get("system") == identity["source"]:
+        raise LifecycleError(503, "cleanup_unavailable")
+    try:
+        dependencies = Dependencies(conn, raw)
+        dependencies.discover()
+        dependencies.check_retained_containers()
+        from .recall.source_cleanup import _paths
+        _paths(store, settings)
+    except (OSError, sqlite3.Error, ValueError):
+        raise LifecycleError(503, "cleanup_unavailable") from None
 
 
 def _change_state(conn, identity, replacement, lifecycle, tombstone, timestamp):
@@ -126,7 +158,7 @@ def record(settings, request):
     action = request["action"]
     identity = _identity(request)
     replacement = _identity(request, replacement=True) if action == "supersede" else None
-    operation_key = digest(DOMAIN + "\0operation\0" + request["operation_id"])
+    operation_key = digest(DOMAIN + "\0operation\0" + encode([request["source"], request["operation_id"]]))
     fingerprint = digest(DOMAIN + "\0request\0" + encode(request))
     erase = action == "privacy_delete"
 
@@ -135,58 +167,66 @@ def record(settings, request):
         cached = _receipt(conn, operation_key, fingerprint)
         if cached is not None:
             return cached, True
+        previous_journal_mode = None
         if erase:
-            _prepare_privacy_store(store)
+            _precheck_privacy_delete(store, settings, identity)
+            previous_journal_mode = _prepare_privacy_store(store)
 
-        with store.transaction(immediate=True):
-            cached = _receipt(conn, operation_key, fingerprint)
-            if cached is not None:
-                return cached, True
-            raw = _raw_row(conn, identity)
-            if raw is None:
-                raise LifecycleError(404, "target_not_found")
-            state = raw_lifecycle(conn, identity["source"], identity["source_event_id"])
-            if not erase and state != "active" and not (action == "hide" and state == "hidden"):
-                raise LifecycleError(409, "target_unavailable")
-            if replacement and (replacement == identity or _raw_row(conn, replacement) is None
-                                or raw_lifecycle(conn, replacement["source"],
-                                                 replacement["source_event_id"]) != "active"):
-                raise LifecycleError(409, "replacement_unavailable")
+        try:
+            with store.transaction(immediate=True):
+                cached = _receipt(conn, operation_key, fingerprint)
+                if cached is not None:
+                    return cached, True
+                raw = _raw_row(conn, identity)
+                if raw is None:
+                    raise LifecycleError(404, "target_not_found")
+                state = raw_lifecycle(conn, identity["source"], identity["source_event_id"])
+                if not erase and state != "active" and not (action == "hide" and state == "hidden"):
+                    raise LifecycleError(409, "target_unavailable")
+                if replacement and (replacement == identity or _raw_row(conn, replacement) is None
+                                    or raw_lifecycle(conn, replacement["source"],
+                                                     replacement["source_event_id"]) != "active"):
+                    raise LifecycleError(409, "replacement_unavailable")
 
-            if erase and settings.source.get("system") == identity["source"]:
-                raise LifecycleError(503, "cleanup_unavailable")
-            locks.enter_context(pipeline_lock(settings.database))
-            if erase and conn.execute("PRAGMA main.journal_mode").fetchone()[0] != "delete":
-                raise LifecycleError(503, "cleanup_unavailable")
-            dependencies = Dependencies(conn, raw)
-            dependencies.discover()
-            affected = dependencies.documents | dependencies.works
-            timestamp = now()
-            tombstone = ("tombstone_" + digest(DOMAIN + "\0tombstone\0"
-                         + encode([identity["source"], identity["source_event_id"]])) if erase else None)
-            _change_state(conn, identity, replacement, ACTIONS[action], tombstone, timestamp)
-            conn.executemany(
-                "INSERT OR IGNORE INTO source_lifecycle_documents VALUES (?,?)",
-                ((key, identity["raw_id"]) for key in sorted(affected)),
-            )
+                if erase and settings.source.get("system") == identity["source"]:
+                    raise LifecycleError(503, "cleanup_unavailable")
+                locks.enter_context(pipeline_lock(settings.database))
+                if erase and str(conn.execute("PRAGMA main.journal_mode").fetchone()[0]).lower() != "delete":
+                    raise LifecycleError(503, "cleanup_unavailable")
+                if erase:
+                    ensure_tombstone_trigger(conn)
+                dependencies = Dependencies(conn, raw)
+                dependencies.discover()
+                affected = dependencies.documents | dependencies.works
+                timestamp = now()
+                tombstone = ("tombstone_" + digest(DOMAIN + "\0tombstone\0"
+                             + encode([identity["source"], identity["source_event_id"]])) if erase else None)
+                _change_state(conn, identity, replacement, ACTIONS[action], tombstone, timestamp)
+                conn.executemany(
+                    "INSERT OR IGNORE INTO source_lifecycle_documents VALUES (?,?)",
+                    ((key, identity["raw_id"]) for key in sorted(affected)),
+                )
+                if erase:
+                    from .recall.index_safety import _lock as index_lock
+                    from .recall.source_cleanup import purge_indexes
+                    locks.enter_context(index_lock(settings.database))
+                    dependencies.erase(timestamp)
+                    purge_indexes(store, settings, dependencies)
+                else:
+                    dependencies.retire_pipeline(erase=False)
+
+                payload = {
+                    "status": "recorded", "operation_id": request["operation_id"], "action": action,
+                    "target": identity, "replacement": replacement,
+                    "affected_document_ids": sorted(affected), "tombstone_id": tombstone,
+                    "scope": "active_store",
+                }
+                receipt = encode({**payload, "receipt_digest": digest(DOMAIN + "\0" + encode(payload))})
+                conn.execute(
+                    "INSERT INTO source_lifecycle_operations VALUES (?,?,?,?,?,?)",
+                    (operation_key, fingerprint, action, identity["raw_id"], receipt, timestamp),
+                )
+            return receipt, False
+        finally:
             if erase:
-                from .recall.index_safety import _lock as index_lock
-                from .recall.source_cleanup import purge_indexes
-                locks.enter_context(index_lock(settings.database))
-                dependencies.erase(timestamp)
-                purge_indexes(store, settings, dependencies)
-            else:
-                dependencies.retire_pipeline(erase=False)
-
-            payload = {
-                "status": "recorded", "operation_id": request["operation_id"], "action": action,
-                "target": identity, "replacement": replacement,
-                "affected_document_ids": sorted(affected), "tombstone_id": tombstone,
-                "scope": "active_store",
-            }
-            receipt = encode({**payload, "receipt_digest": digest(DOMAIN + "\0" + encode(payload))})
-            conn.execute(
-                "INSERT INTO source_lifecycle_operations VALUES (?,?,?,?,?,?)",
-                (operation_key, fingerprint, action, identity["raw_id"], receipt, timestamp),
-            )
-        return receipt, False
+                _restore_journal_mode(conn, previous_journal_mode)

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .source_state import document_lifecycle, raw_lifecycle, source_identity
+from .source_state import TOMBSTONE_TRIGGER_SQL, document_lifecycle, raw_lifecycle, source_identity
 
 
 SCHEMA_VERSION = 10
@@ -91,8 +91,12 @@ class Store:
             version = 9
         if version == 9:
             migration = Path(__file__).with_name("schema_v10.sql").read_text(encoding="utf-8")
+            has_raw = self.conn.execute(
+                "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='raw_events'"
+            ).fetchone()
+            extra = ("\n" + TOMBSTONE_TRIGGER_SQL) if has_raw else ""
             try:
-                self.conn.executescript("BEGIN;\n" + migration + "\nCOMMIT;")
+                self.conn.executescript("BEGIN;\n" + migration + extra + "\nCOMMIT;")
             except BaseException:
                 self.close()
                 raise

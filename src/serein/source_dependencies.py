@@ -273,7 +273,6 @@ class Dependencies:
             "personal_records": ("payload_json",),
             "injection_debug": ("payload_json",),
             "host_deliveries": ("payload",),
-            "chat_resume_contexts": ("payload_json",),
             "narrative_proposals": ("metadata_json",),
             "pipeline_arc_links": ("candidate_json", "decision_json"),
             "narrative_materials": ("metadata_json",),
@@ -286,6 +285,12 @@ class Dependencies:
                        for col in columns):
                     doomed.append(row["record_rowid"])
             self._remove(table, "rowid", doomed)
+        # chat_resume_contexts stores rendered plain-text continuation snapshots
+        # without structured document/raw IDs. Every prior row is already
+        # invalidated by source_generation on commit (chat_resume.retained), so
+        # clearing the table atomically guarantees no derived or short-raw residue.
+        if "chat_resume_contexts" in self.tables:
+            self.conn.execute("DELETE FROM main.chat_resume_contexts")
         for row in self.rows("background_state", "name,value_json"):
             name = row["name"]
             value = _json(row["value_json"])

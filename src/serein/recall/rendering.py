@@ -14,6 +14,8 @@ def _arcs(reader, hits, arc_key=None):
     rows = reader.store.conn.execute("SELECT id FROM documents WHERE kind='narrative' AND lifecycle='active' ORDER BY id")
     for row in rows:
         obj = reader.read(row['id'], with_evidence=False)
+        if not obj['readable'] or not obj.get('document'):
+            continue
         doc = obj['document']
         meta = doc['metadata'].get('legacy_registry', doc['metadata'])
         key = meta.get('arc_key')

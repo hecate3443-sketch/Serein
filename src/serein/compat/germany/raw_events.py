@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ...core.source_state import active_raw_table, audit_raw_table, raw_lifecycle, source_state_available
+from ...core.source_state import active_raw_table, audit_raw_table, ensure_tombstone_trigger, raw_lifecycle
 from .raw_text import strip_worldbook_context, strip_kelivo_memory_context, strip_rikkahub_time_context
 
 
@@ -165,16 +165,7 @@ class RawEventStore:
             WHERE source_event_id != ''
             """
         )
-        if source_state_available(conn):
-            conn.execute("""
-                CREATE TRIGGER IF NOT EXISTS raw_block_tombstone BEFORE INSERT ON raw_events
-                WHEN EXISTS (
-                    SELECT 1 FROM source_lifecycle_sources
-                    WHERE source=NEW.source AND source_event_id=NEW.source_event_id AND lifecycle='tombstoned'
-                ) BEGIN
-                    SELECT RAISE(ABORT, 'source_tombstoned');
-                END
-            """)
+        ensure_tombstone_trigger(conn)
         try:
             conn.execute(
                 """

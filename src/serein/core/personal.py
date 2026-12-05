@@ -105,9 +105,12 @@ class Personal:
         selected=kinds or ('scene','event','narrative')
         if any(kind not in ('scene','event','narrative') for kind in selected):raise ValueError('Invalid favorite memory kind')
         with Reader(self.database) as reader:
+            from .source_state import active_document_clause
+            active_doc = active_document_clause(reader.store.conn, 'd.id')
             rows=reader.store.conn.execute('SELECT p.document_id FROM personal_records p JOIN documents d ON d.id=p.document_id '
                 "WHERE p.scope='favorite' AND p.deleted=0 AND json_extract(p.payload_json,'$.favorite')=1 "
                 "AND d.lifecycle IN ('active','archived') AND (? OR d.lifecycle='active') "
+                f'AND {active_doc} '
                 'AND d.kind IN ('+','.join('?' for _ in selected)+') '
                 'ORDER BY p.updated_at DESC,p.key LIMIT ? OFFSET ?',(include_archived,*selected,limit+1,offset)).fetchall()
             items=[reader.read(r[0],with_evidence=with_evidence) for r in rows[:limit]]

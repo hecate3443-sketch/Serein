@@ -2,6 +2,7 @@
 import json
 import re
 
+from ..core.source_state import active_document_clause
 from ..core.store import Store, Conflict, encode, digest, now
 
 WRITING_RULE = ('准备换窗时，由正在聊天的主模型写这一窗：我眼中的你、我眼中的自己、这一窗发生的事。'
@@ -10,8 +11,9 @@ WRITING_RULE = ('准备换窗时，由正在聊天的主模型写这一窗：我
 
 
 def latest_shadow(store):
-    return store.conn.execute("SELECT * FROM historical_works WHERE kind='shadow' "
-        "AND id NOT IN (SELECT document_id FROM deletions) "
+    active_doc = active_document_clause(store.conn, 'id')
+    return store.conn.execute(f"SELECT * FROM historical_works WHERE kind='shadow' "
+        f"AND id NOT IN (SELECT document_id FROM deletions) AND {active_doc} "
         "ORDER BY COALESCE(julianday(json_extract(metadata_json,'$.created_at')),0) DESC,id DESC LIMIT 1").fetchone()
 
 
@@ -62,8 +64,9 @@ def continuity_shadow(store, row):
 
     collect(row, 1)
     if len(views) < len(VIEW_LABELS):
-        older = store.conn.execute("SELECT title,body_md,metadata_json FROM historical_works "
-            "WHERE kind='shadow' AND id NOT IN (SELECT document_id FROM deletions) AND id<>? "
+        active_doc = active_document_clause(store.conn, 'id')
+        older = store.conn.execute(f"SELECT title,body_md,metadata_json FROM historical_works "
+            f"WHERE kind='shadow' AND id NOT IN (SELECT document_id FROM deletions) AND {active_doc} AND id<>? "
             "ORDER BY COALESCE(julianday(json_extract(metadata_json,'$.created_at')),0) DESC,id DESC", (row['id'],))
         for position, source in enumerate(older, 2):
             collect(source, position)
@@ -114,8 +117,9 @@ class WindowShadows:
         key = 'shadow:'+window_id
         scene_ids = list(dict.fromkeys(scene_ids or []))
         with Store(self.database) as store, store.transaction(immediate=True):
+            active_doc = active_document_clause(store.conn, 'id')
             for scene in scene_ids:
-                if not store.conn.execute("SELECT 1 FROM documents WHERE id=? AND kind='scene' AND lifecycle='active'",(scene,)).fetchone():
+                if not store.conn.execute(f"SELECT 1 FROM documents WHERE id=? AND kind='scene' AND lifecycle='active' AND {active_doc}",(scene,)).fetchone():
                     raise ValueError('Window shadow references an unavailable Scene')
             old = store.conn.execute("SELECT * FROM historical_works WHERE id=?",(key,)).fetchone()
             if store.conn.execute('SELECT 1 FROM deletions WHERE document_id=?',(key,)).fetchone():
@@ -141,8 +145,9 @@ class WindowShadows:
         """Read the shadow's full content once, with section headings preserved. Omit window_id for the latest; explicit IDs are for history/editing."""
         with Store(self.database,read_only=True) as store:
             store.conn.execute("BEGIN")
-            row = store.conn.execute("SELECT * FROM historical_works WHERE kind='shadow' AND id IN (?,?) "
-                "AND id NOT IN (SELECT document_id FROM deletions)",(window_id,'shadow:'+window_id)).fetchone() if window_id else latest_shadow(store)
+            active_doc = active_document_clause(store.conn, 'id')
+            row = store.conn.execute(f"SELECT * FROM historical_works WHERE kind='shadow' AND id IN (?,?) "
+                f"AND id NOT IN (SELECT document_id FROM deletions) AND {active_doc}",(window_id,'shadow:'+window_id)).fetchone() if window_id else latest_shadow(store)
             if row is None:return {'status':'not_found'}
             meta=json.loads(row['metadata_json'])
             return {'status':'ok','id':row['id'],'window_id':meta.get('window_id'), 'title':row['title'],

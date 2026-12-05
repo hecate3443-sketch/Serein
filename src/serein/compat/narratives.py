@@ -5,6 +5,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from threading import RLock
 
+from ..core.source_state import active_document_clause, is_document_active
 from ..core.store import Store, digest, encode, now
 from ..core.notebook import resolve_entry
 from ..ingest.legacy_narrative import KINDS, add_material
@@ -86,9 +87,10 @@ class Narratives(NarrativeRollStore):
         return {'status': 'deleted', 'narrative_id': narrative_id}
 
     def _registry(self):
+        active_doc = active_document_clause(self.store.conn, 'id')
         return {'schema_version': 'narrative-roll-registry-v1', 'rolls': [
             self.store.read(row[0])['metadata']['legacy_registry']
-            for row in self.store.conn.execute("SELECT id FROM documents WHERE kind='narrative' AND lifecycle!='deleted'")
+            for row in self.store.conn.execute(f"SELECT id FROM documents WHERE kind='narrative' AND lifecycle!='deleted' AND {active_doc}")
         ]}
 
     def _light(self, item):
@@ -96,7 +98,8 @@ class Narratives(NarrativeRollStore):
 
     def _evidence_range(self, entry):
         # Read dates from the bound records, without loading their bodies or the upload blobs.
-        dates = self.store.conn.execute("""
+        active_doc = active_document_clause(self.store.conn, 'd.id')
+        dates = self.store.conn.execute(f"""
             WITH event_ids(id) AS (
               SELECT value FROM json_each(?)
               UNION SELECT event_id FROM event_arc_links WHERE arc_key=?
@@ -107,14 +110,14 @@ class Narratives(NarrativeRollStore):
                      json_extract(r.metadata_json,'$.local_end_date')
                 FROM event_ids ids JOIN documents d ON d.id=ids.id
                 JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
-               WHERE d.kind='event' AND d.lifecycle='active'
+               WHERE d.kind='event' AND d.lifecycle='active' AND {active_doc}
               UNION ALL
               SELECT COALESCE(NULLIF(json_extract(r.metadata_json,'$.date'),''),
                               NULLIF(json_extract(r.metadata_json,'$.event_date'),''),
                               json_extract(r.metadata_json,'$.created')), NULL
                 FROM json_each(?) ids JOIN documents d ON d.id=ids.value
                 JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
-               WHERE d.kind='scene' AND d.lifecycle='active'
+               WHERE d.kind='scene' AND d.lifecycle='active' AND {active_doc}
               UNION ALL
               SELECT day, NULL FROM diary_entries WHERE visibility='active' AND deleted_at=''
                  AND (unlock_at='' OR julianday(unlock_at)<=julianday('now'))
@@ -214,7 +217,8 @@ class Narratives(NarrativeRollStore):
                 key = int(raw) if kind == 'diary' else str(raw)
                 document = self.store.read(str(key)) if kind != 'diary' else None
                 available = (resolve_entry(self.store, key, kind='diary')['resolution'] == 'active'
-                             if kind == 'diary' else bool(document and document['kind'] == kind and document['lifecycle'] == 'active'))
+                             if kind == 'diary' else bool(document and document['kind'] == kind and document['lifecycle'] == 'active'
+                                                          and is_document_active(self.store.conn, str(key))))
                 if not available or str(key) in excluded or key in existing:
                     continue
                 existing.append(key)

@@ -3,10 +3,27 @@
 import json
 
 
+TOMBSTONE_TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS raw_block_tombstone BEFORE INSERT ON raw_events
+WHEN EXISTS (
+    SELECT 1 FROM source_lifecycle_sources
+    WHERE source=NEW.source AND source_event_id=NEW.source_event_id AND lifecycle='tombstoned'
+) BEGIN
+    SELECT RAISE(ABORT, 'source_tombstoned');
+END;
+""".strip()
+
+
 def source_state_available(conn):
     return conn.execute(
         "SELECT 1 FROM main.sqlite_master WHERE name='source_lifecycle_sources'"
     ).fetchone() is not None
+
+
+def ensure_tombstone_trigger(conn):
+    if (source_state_available(conn)
+            and conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='raw_events'").fetchone()):
+        conn.execute(TOMBSTONE_TRIGGER_SQL)
 
 
 def active_raw_table(conn):
@@ -15,6 +32,22 @@ def active_raw_table(conn):
 
 def audit_raw_table(conn):
     return "lifecycle_raw_audit" if source_state_available(conn) else "raw_events"
+
+
+def active_document_clause(conn, column="id"):
+    if source_state_available(conn):
+        return f"NOT EXISTS (SELECT 1 FROM source_lifecycle_documents _sld WHERE _sld.document_id={column})"
+    return "1=1"
+
+
+def inactive_document_ids(conn):
+    if source_state_available(conn):
+        return {row[0] for row in conn.execute("SELECT DISTINCT document_id FROM source_lifecycle_documents")}
+    return set()
+
+
+def is_document_active(conn, document_id):
+    return document_lifecycle(conn, document_id) == "active"
 
 
 def raw_lifecycle(conn, source, source_event_id):

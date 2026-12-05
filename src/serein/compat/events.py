@@ -11,6 +11,7 @@ from contextlib import closing
 from contextvars import ContextVar
 from pathlib import Path
 
+from ..core.source_state import is_document_active
 from ..core.store import Store, digest, encode, now
 from .germany.fact_events import FactEventStore, FactEventSettlementBlockedError, _normalized_search_text, _normalize_item
 
@@ -104,7 +105,7 @@ class Events(FactEventStore):
         with closing(self._connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute('SELECT * FROM fact_events WHERE item_id=?', (key,)).fetchone()
-            if row is None or row['item_type'] != 'event' or row['status'] == 'tombstoned':
+            if row is None or row['item_type'] != 'event' or row['status'] == 'tombstoned' or not is_document_active(conn, key):
                 return {'status': 'not_found', 'event_id': key}
             if row['status'] == 'superseded' or row['updated_at'] != expected_updated_at:
                 return {'status': 'conflict', 'event_id': key, 'updated_at': row['updated_at']}

@@ -21,6 +21,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .evidence import normalize_evidence_ref
+from ...core.source_state import active_document_clause
 
 
 SCHEMA_VERSION = "fact-event-v1"
@@ -763,10 +764,11 @@ class FactEventStore:
             }
         self._init_db()
         with closing(self._connect()) as conn:
+            active_doc = active_document_clause(conn, "item_id")
             rows = {
                 str(row["item_id"]): row
                 for row in conn.execute(
-                    f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in ids)})",
+                    f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in ids)}) AND {active_doc}",
                     ids,
                 ).fetchall()
             }
@@ -788,7 +790,7 @@ class FactEventStore:
                 str(row["item_id"]): row
                 for row in (
                     conn.execute(
-                        f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in resolved_ids)})",
+                        f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in resolved_ids)}) AND {active_doc}",
                         resolved_ids,
                     ).fetchall()
                     if resolved_ids
@@ -874,6 +876,7 @@ class FactEventStore:
         self._init_db()
         candidate_ids: set[str] = set()
         with closing(self._connect()) as conn:
+            active_event = active_document_clause(conn, "event.item_id")
             for offset in range(0, len(source_keys), SOURCE_KEY_LOOKUP_SQL_CHUNK):
                 chunk = source_keys[offset : offset + SOURCE_KEY_LOOKUP_SQL_CHUNK]
                 values_sql = ",".join("(?,?,?)" for _ in chunk)
@@ -892,6 +895,7 @@ class FactEventStore:
                      AND source.message_id=query_key.message_id
                     JOIN fact_events AS event ON event.item_id=source.item_id
                     WHERE event.item_type='event' AND event.status='active'
+                      AND {active_event}
                     ORDER BY event.source_ended_at DESC,
                              event.created_at DESC,
                              event.item_id DESC
@@ -1225,7 +1229,8 @@ class FactEventStore:
         if not os.path.exists(self.db_path):
             return None
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM fact_events WHERE item_id=?", (safe_id,)).fetchone()
+            active_doc = active_document_clause(conn, "item_id")
+            row = conn.execute(f"SELECT * FROM fact_events WHERE item_id=? AND {active_doc}", (safe_id,)).fetchone()
             return self._row_payload(conn, row, include_sources=include_sources) if row else None
 
     def replacement_family(self, item_id: str) -> dict[str, Any]:
@@ -1253,8 +1258,9 @@ class FactEventStore:
         conn: sqlite3.Connection,
         item_id: str,
     ) -> dict[str, Any]:
+        active_doc = active_document_clause(conn, "item_id")
         rows = conn.execute(
-            "SELECT item_id, status, supersedes_item_id FROM fact_events"
+            f"SELECT item_id, status, supersedes_item_id FROM fact_events WHERE {active_doc}"
         ).fetchall()
         by_id = {str(row["item_id"]): row for row in rows}
         if item_id not in by_id:
@@ -1415,8 +1421,9 @@ class FactEventStore:
                 "OR INSTR(normalized_search_text(body), normalized_search_text(?)) > 0)"
             )
             params.extend([safe_query, safe_query])
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with closing(self._connect()) as conn:
+            clauses.append(active_document_clause(conn, "fact_events.item_id"))
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
             count = int(conn.execute(f"SELECT COUNT(*) FROM fact_events{where}", params).fetchone()[0])
             rows = conn.execute(
                 f"""
