@@ -137,8 +137,12 @@ def routes(settings, auth):
         except (TypeError, AttributeError):
             return JSONResponse({'status': 'invalid', 'message': '选材数据格式无效，请重新找材料。'}, status_code=400)
         with narrative_transaction(settings.database, write=True) as rolls:
-            document = rolls.store.read(key)
-            if document and (document['lifecycle'] == 'deleted' or not is_document_active(rolls.store.conn, key)):
+            conn = rolls.store.conn
+            doc_row = conn.execute('SELECT lifecycle FROM documents WHERE id=?', (key,)).fetchone()
+            deleted_row = conn.execute('SELECT 1 FROM deletions WHERE document_id=?', (key,)).fetchone()
+            if (not is_document_active(conn, key)
+                    or deleted_row is not None
+                    or (doc_row is not None and doc_row['lifecycle'] == 'deleted')):
                 return JSONResponse({'status': 'conflict', 'reason': 'narrative_deleted',
                     'message': '这本叙事卷已经删除，请重新找材料后新建。'}, status_code=409)
             for kind in ('event', 'scene'):

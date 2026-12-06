@@ -111,13 +111,16 @@ async def _model_decision(settings,event,candidates,invoke_model=None):
 def _finish(database,row,candidates,decision):
     with Store(database) as store,store.transaction(immediate=True):
         queued=store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?',(row['event_id'],)).fetchone()
+        if (not queued or queued['status']!='pending'
+                or queued['event_fingerprint']!=row['event_fingerprint']
+                or ('attempts' in row and queued['attempts']!=row['attempts'])):
+            return {'status':'unchanged','event_id':row['event_id']}
+        if not is_document_active(store.conn, row['event_id']):
+            return {'status':'unchanged','event_id':row['event_id']}
         fact=store.conn.execute("SELECT fingerprint,status,item_type FROM fact_events WHERE item_id=?",(row['event_id'],)).fetchone()
         current=store.read(row['event_id'])
-        if (not queued or queued['status']!='pending'
-                or queued['event_fingerprint']!=row['event_fingerprint']):
-            return {'status':'unchanged','event_id':row['event_id']}
         if (not fact or fact['item_type']!='event' or fact['status']!='active' or fact['fingerprint']!=row['event_fingerprint']
-                or not current or current['lifecycle']!='active' or not is_document_active(store.conn, row['event_id'])):
+                or not current or current['lifecycle']!='active'):
             decision={'action':'unassigned','arc_key':'','reason':'Event 已变化或不再有效'}
         else:
             store.conn.execute('DELETE FROM fact_event_arc_links WHERE event_id=? AND event_fingerprint!=?',
@@ -131,7 +134,13 @@ def _finish(database,row,candidates,decision):
             elif not existing:
                 arc=Narratives(store).read_by_arc_key(decision['arc_key'])
                 if arc.get('status')!='ok' or str(arc.get('lifecycle') or 'active')!='active':
+                    selected_nid=next((str(item.get('narrative_id') or '') for item in candidates
+                                       if item.get('arc_key')==decision['arc_key']),'')
+                    if selected_nid and not is_document_active(store.conn, selected_nid):
+                        return {'status':'unchanged','event_id':row['event_id']}
                     raise ValueError('候选 Arc 已变化，请重新判断')
+                if not is_document_active(store.conn, str(arc.get('narrative_id') or '')):
+                    return {'status':'unchanged','event_id':row['event_id']}
                 if row['event_id'] in set(map(str,arc.get('excluded_event_ids') or [])):
                     decision={'action':'unassigned','arc_key':'','reason':'该 Event 已从候选 Arc 明确撤出'}
                 else:
@@ -148,16 +157,19 @@ async def process(settings, *, invoke_model=None):
     initialize(settings.database)
     with Store(settings.database,read_only=True) as store:
         active_doc = active_document_clause(store.conn, 'event_id')
-        row=store.conn.execute(f"SELECT * FROM pipeline_arc_links WHERE status='pending' AND {active_doc} ORDER BY created_at,event_id LIMIT 1").fetchone()
-        if not row:return {'status':'waiting','processed':0}
-        event=store.read(row['event_id'])
-        if not event:
-            candidates=[];decision={'action':'unassigned','arc_key':'','reason':'Event 不存在'}
-        else:
-            candidates=candidate_arcs(store,event)
-            decision=({'action':'unassigned','arc_key':'','reason':'没有命中已有 Arc 的检索词'} if not candidates
-                      else await _model_decision(settings,event,candidates,invoke_model))
-    return {**_finish(settings.database,dict(row),candidates,decision),'processed':1}
+        queued_row=store.conn.execute(f"SELECT * FROM pipeline_arc_links WHERE status='pending' AND {active_doc} ORDER BY created_at,event_id LIMIT 1").fetchone()
+        if not queued_row:return {'status':'waiting','processed':0}
+        row=dict(queued_row)
+        loaded=store.read(row['event_id'])
+        event=({'id':loaded['id'],'title':loaded['title'],'body_md':loaded['body_md']} if loaded else None)
+        candidates=candidate_arcs(store,event) if event else []
+    if not event:
+        decision={'action':'unassigned','arc_key':'','reason':'Event 不存在'}
+    elif not candidates:
+        decision={'action':'unassigned','arc_key':'','reason':'没有命中已有 Arc 的检索词'}
+    else:
+        decision=await _model_decision(settings,event,candidates,invoke_model)
+    return {**_finish(settings.database,row,candidates,decision),'processed':1}
 
 
 async def run(settings):
@@ -166,7 +178,8 @@ async def run(settings):
         except Exception as error:
             logging.getLogger(__name__).exception('Arc linking failed; Event remains unbound')
             with Store(settings.database) as store:
-                row=store.conn.execute("SELECT event_id FROM pipeline_arc_links WHERE status='pending' ORDER BY created_at,event_id LIMIT 1").fetchone()
+                active_doc = active_document_clause(store.conn, 'event_id')
+                row=store.conn.execute(f"SELECT event_id FROM pipeline_arc_links WHERE status='pending' AND {active_doc} ORDER BY created_at,event_id LIMIT 1").fetchone()
                 if row:store.conn.execute("UPDATE pipeline_arc_links SET status='error',attempts=attempts+1,error=?,updated_at=? WHERE event_id=?",
                     (str(error)[:500],now(),row[0]))
         await asyncio.sleep(15)

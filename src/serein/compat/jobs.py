@@ -107,6 +107,14 @@ async def _update_scene_jobs(settings, linker):
                 if result.get('normal_relink_required') and linker.enabled and linker.auto_enabled:
                     result = await linker.link_scene(key, scenes, EmbeddingCandidates(settings))
                     if result.get('status') == 'skipped' and result.get('reason') == 'scene_lifecycle_inactive':
+                        with Store(settings.database) as store, store.transaction(immediate=True):
+                            if not is_document_active(store.conn, key):
+                                continue
+                            store.conn.execute('DELETE FROM scene_jobs WHERE scene_id=? AND sequence<=?', (key, sequence))
+                            state.update(status='skipped', reason='candidate_lifecycle_inactive', error='',
+                                         attempts=result.get('attempts', []), updated_at=now())
+                            store.conn.execute('UPDATE background_state SET value_json=? WHERE name=?',
+                                               (encode(state), 'scene-job:'+key))
                         continue
                     if result.get('status') in ('failed', 'unavailable'):
                         attempts = result.get('attempts', [])
