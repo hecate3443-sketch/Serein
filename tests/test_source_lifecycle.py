@@ -2682,4 +2682,184 @@ class SourceLifecycleTests(unittest.TestCase):
         self.assertEqual(fresh.status_code, 200, fresh.text)
         self.assertEqual(fresh.json()["status"], "created")
 
+    def test_import_tag_jobs_api_excludes_inactive_and_retries_only_active(self):
+        import asyncio
+        from serein.imports import initialize_imports
+        from serein.import_tagging import process as process_tagging
+
+        initialize_imports(self.settings.database)
+        # Ingest additional V4 raws for superseded and privacy_deleted cases.
+        raw_sup = self.ingest("itj-sup", f"Superseded raw {DERIVED}")
+        raw_pdel = self.ingest("itj-pdel", f"Privacy deleted raw {DERIVED}")
+        raw_pdel_extra = self.ingest("itj-sup-repl", "Replacement for superseded tagging doc")
+
+        # 1. Inactive scenes: hidden, superseded, privacy_deleted, and ordinary deleted (21+ earlier rowids to test LIMIT 20 backfill).
+        self.create_scene("scene_itj_hidden", f"Hidden {DERIVED}", [(FIRST, "original", CANARY)])
+        self.create_scene("scene_itj_sup", f"Superseded {DERIVED}", [(FIRST, "itj-sup", f"Superseded raw {DERIVED}")])
+        self.create_scene("scene_itj_pdel", f"PrivacyDeleted {DERIVED}", [(FIRST, "itj-pdel", f"Privacy deleted raw {DERIVED}")])
+        with Store(self.settings.database) as store, store.transaction(immediate=True):
+            store.create("scene_itj_deleted", "scene", "Deleted", "Ordinary deleted scene")
+            store.set_lifecycle("scene_itj_deleted", "deleted")
+            # 22 hidden/deleted padding scenes inserted BEFORE active scenes to verify LIMIT 20 & retry backfill.
+            for idx in range(22):
+                sid = f"scene_itj_pad_{idx:02d}"
+                store.create(sid, "scene", f"Pad {idx}", "Deleted padding scene")
+                store.set_lifecycle(sid, "deleted")
+            # Active scenes: one ordinary active (no lifecycle rows) + two active V4 scenes (one failed, one done).
+            store.create("scene_itj_plain_active", "scene", "PlainActive", "Plain active body without lifecycle record")
+        self.create_scene("scene_itj_v4_active", f"ActiveV4 {UNAFFECTED}", [("v4:elsewhere", "independent", UNAFFECTED)])
+        self.create_scene("scene_itj_v4_done", "ActiveDone", [("v4:elsewhere", "independent", UNAFFECTED)])
+
+        with Store(self.settings.database) as store, store.transaction(immediate=True):
+            store.conn.execute("DELETE FROM import_tag_jobs")
+            store.conn.execute("DELETE FROM tagging_outbox")
+            # Insert inactive failed jobs FIRST (lower rowids than active jobs).
+            inactive_rows = [
+                ("scene_itj_hidden", "h_hid", "failed", 2, f"SECRET_ERR_HIDDEN_{DERIVED}"),
+                ("scene_itj_sup", "h_sup", "failed", 3, f"SECRET_ERR_SUP_{DERIVED}"),
+                ("scene_itj_pdel", "h_pdel", "failed", 4, f"SECRET_ERR_PDEL_{DERIVED}"),
+                ("scene_itj_deleted", "h_del", "failed", 5, "SECRET_ERR_ORDINARY_DELETED"),
+            ] + [
+                (f"scene_itj_pad_{idx:02d}", f"h_pad_{idx}", "failed", 1, f"SECRET_ERR_PAD_{idx}")
+                for idx in range(22)
+            ]
+            for doc_id, bhash, st, att, err in inactive_rows:
+                store.conn.execute(
+                    "INSERT INTO import_tag_jobs(document_id,body_hash,upload_id,status,attempts,error) VALUES (?,?,'',?,?,?)",
+                    (doc_id, bhash, st, att, err),
+                )
+            # Insert active jobs AFTER inactive jobs.
+            active_rows = [
+                ("scene_itj_plain_active", "h_plain", "failed", 1, "active_err_plain"),
+                ("scene_itj_v4_active", "h_v4", "failed", 2, "active_err_v4"),
+                ("scene_itj_v4_done", "h_done", "done", 1, ""),
+            ]
+            for doc_id, bhash, st, att, err in active_rows:
+                store.conn.execute(
+                    "INSERT INTO import_tag_jobs(document_id,body_hash,upload_id,status,attempts,error) VALUES (?,?,'',?,?,?)",
+                    (doc_id, bhash, st, att, err),
+                )
+
+        client = self.client()
+        self.assertEqual(self.post(client, "hide", operation_id="op-itj-hide").status_code, 200)
+        self.assertEqual(
+            self.post(
+                client, "supersede", operation_id="op-itj-sup",
+                source=FIRST, source_event_id="itj-sup", raw_id=raw_sup,
+                replacement_source_event_id="itj-sup-repl", replacement_raw_id=raw_pdel_extra,
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.post(
+                client, "privacy_delete", operation_id="op-itj-pdel",
+                source=FIRST, source_event_id="itj-pdel", raw_id=raw_pdel,
+            ).status_code,
+            200,
+        )
+
+        # Verify privacy_delete removed its job, while hide/supersede retained underlying rows untouched.
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertIsNone(store.conn.execute("SELECT 1 FROM import_tag_jobs WHERE document_id='scene_itj_pdel'").fetchone())
+            snapshot_before = {
+                row["document_id"]: dict(row)
+                for row in store.conn.execute(
+                    "SELECT * FROM import_tag_jobs WHERE document_id IN ('scene_itj_hidden','scene_itj_sup','scene_itj_deleted')"
+                ).fetchall()
+            }
+            self.assertEqual(set(snapshot_before), {"scene_itj_hidden", "scene_itj_sup", "scene_itj_deleted"})
+
+        # Even if a residual row pointed to a privacy_deleted document_id, API must still exclude and refuse to retry it.
+        with Store(self.settings.database) as store, store.transaction(immediate=True):
+            store.conn.execute(
+                "INSERT INTO import_tag_jobs(document_id,body_hash,upload_id,status,attempts,error) VALUES ('scene_itj_pdel','h_pdel','','failed',4,?)",
+                (f"SECRET_ERR_PDEL_{DERIVED}",),
+            )
+            snapshot_before["scene_itj_pdel"] = dict(
+                store.conn.execute("SELECT * FROM import_tag_jobs WHERE document_id='scene_itj_pdel'").fetchone()
+            )
+
+        # 2. GET /v1/imports: tagging counts & tagging_errors must exclude all inactive docs and backfill active failures.
+        listing = client.get("/v1/imports", headers=AUTH)
+        self.assertEqual(listing.status_code, 200, listing.text)
+        payload = listing.json()
+        self.assertEqual(payload["tagging"], {"failed": 2, "done": 1})
+        self.assertEqual(
+            payload["tagging_errors"],
+            [
+                {"document_id": "scene_itj_plain_active", "error": "active_err_plain"},
+                {"document_id": "scene_itj_v4_active", "error": "active_err_v4"},
+            ],
+        )
+        self.assertNotIn("SECRET_ERR_", listing.text)
+        self.assertNotIn("scene_itj_hidden", listing.text)
+        self.assertNotIn("scene_itj_sup", listing.text)
+        self.assertNotIn("scene_itj_pdel", listing.text)
+        self.assertNotIn("scene_itj_deleted", listing.text)
+
+        # 3. Single retry (limit=1): skips all inactive rows, retries ONLY first active failed job, returns queued=1.
+        retry_one = client.post("/v1/imports/retry-tagging", json={"limit": 1}, headers=AUTH)
+        self.assertEqual(retry_one.status_code, 200, retry_one.text)
+        self.assertEqual(retry_one.json(), {"queued": 1})
+        with Store(self.settings.database, read_only=True) as store:
+            self.assertEqual(
+                store.conn.execute("SELECT status FROM import_tag_jobs WHERE document_id='scene_itj_plain_active'").fetchone()[0],
+                "pending",
+            )
+            self.assertEqual(
+                store.conn.execute("SELECT status FROM import_tag_jobs WHERE document_id='scene_itj_v4_active'").fetchone()[0],
+                "failed",
+            )
+
+        # 4. Batch mixed retry (no limit): retries ONLY the remaining active failed job, returns queued=1.
+        retry_rest = client.post("/v1/imports/retry-tagging", json={}, headers=AUTH)
+        self.assertEqual(retry_rest.status_code, 200, retry_rest.text)
+        self.assertEqual(retry_rest.json(), {"queued": 1})
+
+        # Second batch retry when only inactive failed jobs remain must queue 0.
+        retry_none = client.post("/v1/imports/retry-tagging", json={}, headers=AUTH)
+        self.assertEqual(retry_none.status_code, 200, retry_none.text)
+        self.assertEqual(retry_none.json(), {"queued": 0})
+
+        # All inactive rows must remain physically intact (for hide/supersede/deleted) with ZERO field changes.
+        with Store(self.settings.database, read_only=True) as store:
+            snapshot_after = {
+                row["document_id"]: dict(row)
+                for row in store.conn.execute(
+                    "SELECT * FROM import_tag_jobs WHERE document_id IN ('scene_itj_hidden','scene_itj_sup','scene_itj_deleted','scene_itj_pdel')"
+                ).fetchall()
+            }
+            self.assertEqual(snapshot_after, snapshot_before)
+            self.assertEqual(
+                store.conn.execute("SELECT status FROM import_tag_jobs WHERE document_id='scene_itj_v4_active'").fetchone()[0],
+                "pending",
+            )
+            self.assertEqual(
+                store.conn.execute("SELECT status FROM import_tag_jobs WHERE document_id='scene_itj_v4_done'").fetchone()[0],
+                "done",
+            )
+
+        # 5. import_tagging.process protection does not regress: only active pending jobs are processed, never inactive.
+        called_titles = []
+
+        async def fake_complete(_model, req):
+            body = json.loads(req["messages"][1]["content"])
+            called_titles.append(body["title"])
+            return {"choices": [{"message": {"content": '{"domain":null,"entities":[]}'}}]}
+
+        with Store(self.settings.database) as store, store.transaction(immediate=True):
+            # Even if an inactive job were marked pending directly, process() must not send it to the model.
+            store.conn.execute("UPDATE import_tag_jobs SET status='pending' WHERE document_id='scene_itj_hidden'")
+            from serein.tagging_entities import snapshot
+            for doc_id in ("scene_itj_plain_active", "scene_itj_v4_active"):
+                _, stamp = snapshot(store, store.read(doc_id))
+                store.conn.execute("UPDATE import_tag_jobs SET body_hash=? WHERE document_id=?", (stamp, doc_id))
+
+        with patch("serein.import_tagging.task_model", return_value={"model": "fake"}), \
+             patch("serein.model_runtime.complete", side_effect=fake_complete):
+            asyncio.run(process_tagging(self.settings.database))
+        self.assertEqual(set(called_titles), {"PlainActive", f"ActiveV4 {UNAFFECTED}"})
+        self.assertNotIn(f"Hidden {DERIVED}", called_titles)
+
+
 
