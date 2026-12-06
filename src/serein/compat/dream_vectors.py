@@ -3,7 +3,7 @@
 import asyncio
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from ..adapters.embedding import EmbeddingClient
@@ -54,7 +54,11 @@ class DreamVectors:
         encoded_vector=encode(vector)
         # Follow the repository's index_lock -> read-only main DB -> index write order
         # without holding any DB connection across the model call or across lock entry.
-        with index_lock(self.settings.database):
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(index_lock(self.settings.database))
+            except RuntimeError:
+                return None
             if not self._is_active_dream(key):
                 return None
             with closing(sqlite3.connect(self.settings.index)) as conn:
@@ -83,8 +87,16 @@ class DreamVectors:
         return json.loads(fetched[1]) if fetched else None
 
     def delete_embedding(self,key):
-        if not self.enabled or not self.settings.index or not Path(self.settings.index).is_file():return
-        with index_lock(self.settings.database), closing(sqlite3.connect(self.settings.index)) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dream_vectors'").fetchone():
-                conn.execute('DELETE FROM dream_vectors WHERE id=?',(key,))
-                conn.commit()
+        if not self.enabled or not self.settings.index or not Path(self.settings.index).is_file():
+            return False
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(index_lock(self.settings.database))
+            except RuntimeError:
+                return False
+            with closing(sqlite3.connect(self.settings.index)) as conn:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dream_vectors'").fetchone():
+                    conn.execute('DELETE FROM dream_vectors WHERE id=?',(key,))
+                    conn.commit()
+                    return True
+        return False

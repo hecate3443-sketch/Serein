@@ -2861,5 +2861,465 @@ class SourceLifecycleTests(unittest.TestCase):
         self.assertEqual(set(called_titles), {"PlainActive", f"ActiveV4 {UNAFFECTED}"})
         self.assertNotIn(f"Hidden {DERIVED}", called_titles)
 
+    def test_arc_linking_finish_blocks_stale_candidate_metadata_resurrection(self):
+        import asyncio
+        from serein import arc_linking
+        from serein.compat.narratives import narrative_transaction
+        from serein.source_lifecycle import record as record_lifecycle
+
+        def make_env(name):
+            sub = self.root / name
+            sub.mkdir()
+            st = Settings(sub / "main.db", sub / "search.db", writable=True, source_lifecycle=True)
+            initialize(st)
+            with Store(st.database) as store:
+                store.conn.execute("PRAGMA journal_mode=WAL")
+            arch = raw_archive(st)
+            raw_v = arch.ingest([{"source_event_id": "v-raw", "source": FIRST, "text": CANARY,
+                                  "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_r = arch.ingest([{"source_event_id": "v-repl", "source": FIRST, "text": "clean replacement raw",
+                                  "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_ev = arch.ingest([{"source_event_id": "ev-raw", "source": "v4:elsewhere", "text": UNAFFECTED,
+                                   "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_s2 = arch.ingest([{"source_event_id": "s2-raw", "source": "v4:elsewhere", "text": "clean seed two",
+                                   "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_s3 = arch.ingest([{"source_event_id": "s3-raw", "source": "v4:elsewhere", "text": "clean seed three",
+                                   "role": "user", "session_id": "window"}])["items"][0]["id"]
+            evs = Events(st.database)
+            items = evs.write_many([
+                {"type": "event", "title": "共同议题", "body": f"围绕共同议题推进讨论 {UNAFFECTED}", "recallable": True,
+                 "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "ev-raw",
+                                  "role": "user", "created_at": "2026-10-01T04:00:00Z", "content": UNAFFECTED, "binding_method": "test"}]},
+                {"type": "event", "title": "受害种子", "body": f"受害种子 {DERIVED}", "recallable": True,
+                 "source_refs": [{"source_system": FIRST, "session_id": "window", "message_id": "v-raw",
+                                  "role": "user", "created_at": "2026-10-01T01:00:00Z", "content": CANARY, "binding_method": "test"}]},
+                {"type": "event", "title": "活跃种子二", "body": "活跃种子二", "recallable": True,
+                 "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "s2-raw",
+                                  "role": "user", "created_at": "2026-10-01T02:00:00Z", "content": "clean seed two", "binding_method": "test"}]},
+                {"type": "event", "title": "活跃种子三", "body": "活跃种子三", "recallable": True,
+                 "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "s3-raw",
+                                  "role": "user", "created_at": "2026-10-01T03:00:00Z", "content": "clean seed three", "binding_method": "test"}]},
+            ])
+            ev_active, s_victim, s2, s3 = [i["item_id"] for i in items["items"]]
+            arc_linking.initialize(st.database)
+            return st, evs, ev_active, s_victim, s2, s3, raw_v, raw_r
+
+        def trigger_action(st, action, raw_v, raw_r, op_id):
+            req = {"version": 1, "operation_id": op_id, "action": action,
+                   "source": FIRST, "source_event_id": "v-raw", "raw_id": raw_v}
+            if action == "supersede":
+                req.update(replacement_source_event_id="v-repl", replacement_raw_id=raw_r)
+            receipt, _ = record_lifecycle(st, req)
+            self.assertEqual(json.loads(receipt)["status"], "recorded")
+
+        def assert_no_deleted_bytes(st, table_markers, byte_markers):
+            # Scan pipeline_arc_links for all markers (including narrative_id), and scan
+            # main DB bytes, WAL/journal sidecars, and a fresh SQLite backup for all
+            # deleted Arc title/entity/reason/arc_key bytes (opaque document_id stays in audit tables).
+            with Store(st.database, read_only=True) as store:
+                blob = json.dumps(
+                    [dict(r) for r in store.conn.execute("SELECT * FROM pipeline_arc_links").fetchall()],
+                    ensure_ascii=False,
+                )
+            for m in table_markers:
+                self.assertNotIn(m, blob)
+            backup_path = st.database.with_suffix(".fresh-backup.db")
+            with closing(sqlite3.connect(st.database)) as src, closing(sqlite3.connect(backup_path)) as dst:
+                src.backup(dst)
+            for path in (st.database, Path(str(st.database) + "-wal"), Path(str(st.database) + "-journal"), backup_path):
+                if path.is_file():
+                    raw = path.read_bytes()
+                    for m in byte_markers:
+                        self.assertNotIn(m.encode("utf-8"), raw, f"leaked {m!r} in {path.name}")
+
+        for action in ("hide", "supersede", "privacy_delete"):
+            # Case A: single candidate becomes inactive while model returns unassigned.
+            with self.subTest(case="single_unassigned", action=action):
+                st, evs, ev_act, s_vic, s2, _s3, raw_v, raw_r = make_env(f"al_p0_single_{action}")
+                secret_title = f"绝密单候选_{action}_7788"
+                secret_entity = f"绝密实体_{action}_9911"
+                secret_reason = f"仅偶然提及{secret_title}"
+                with narrative_transaction(st.database, write=True) as rolls:
+                    self.assertEqual(rolls.publish(
+                        narrative_id="narrative_p0_single", expected_revision=0, title=secret_title,
+                        document=f"# {secret_title}\n\n## 第一人称叙事\n\n## 来源账\n\n- event:{s_vic}\n- event:{s2}\n",
+                        arc_key="arc:p0-single", publication_status="collecting",
+                        query_cues=["共同议题"], primary_entities=[secret_entity], source_event_ids=[s_vic, s2],
+                    )["status"], "created")
+                with Store(st.database) as store, store.transaction(immediate=True):
+                    store.conn.execute("DELETE FROM pipeline_arc_links")
+                    arc_linking.enqueue(store.conn, ev_act, evs.read(ev_act)["fingerprint"])
+
+                async def race_single():
+                    entered, go = asyncio.Event(), asyncio.Event()
+                    async def decide(_payload):
+                        entered.set()
+                        await go.wait()
+                        return {"action": "unassigned", "arc_key": "", "reason": secret_reason}
+                    t = asyncio.create_task(arc_linking.process(st, invoke_model=decide))
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    trigger_action(st, action, raw_v, raw_r, f"op-p0-single-{action}")
+                    go.set()
+                    return await t
+
+                res = asyncio.run(race_single())
+                self.assertEqual(res["status"], "unchanged")
+                self.assertEqual(res.get("reason"), "stale_candidates")
+                with Store(st.database, read_only=True) as store:
+                    qrow = dict(store.conn.execute("SELECT * FROM pipeline_arc_links WHERE event_id=?", (ev_act,)).fetchone())
+                    self.assertEqual(qrow["status"], "pending")
+                    self.assertEqual(qrow["candidate_json"], "[]")
+                    self.assertEqual(qrow["decision_json"], "{}")
+                    self.assertIsNone(store.conn.execute("SELECT 1 FROM fact_event_arc_links WHERE event_id=?", (ev_act,)).fetchone())
+                if action == "privacy_delete":
+                    assert_no_deleted_bytes(
+                        st,
+                        [secret_title, secret_entity, secret_reason, "narrative_p0_single", "arc:p0-single"],
+                        [secret_title, secret_entity, secret_reason, "arc:p0-single"],
+                    )
+                # Next cycle recomputes cleanly with zero candidates and finishes as unassigned.
+                nxt = asyncio.run(arc_linking.process(st))
+                self.assertEqual(nxt["status"], "unassigned")
+
+            # Case B: multi-candidate where unselected candidate A becomes inactive while model attaches to active B.
+            with self.subTest(case="multi_unselected_inactive", action=action):
+                st, evs, ev_act, s_vic, s2, s3, raw_v, raw_r = make_env(f"al_p0_multi_{action}")
+                secret_title = f"绝密副候选_{action}_6655"
+                secret_entity = f"绝密副实体_{action}_4433"
+                with narrative_transaction(st.database, write=True) as rolls:
+                    self.assertEqual(rolls.publish(
+                        narrative_id="narrative_p0_victim_a", expected_revision=0, title=secret_title,
+                        document=f"# {secret_title}\n\n## 第一人称叙事\n\n## 来源账\n\n- event:{s_vic}\n- event:{s2}\n",
+                        arc_key="arc:p0-victim-a", publication_status="collecting",
+                        query_cues=["共同议题"], primary_entities=[secret_entity], source_event_ids=[s_vic, s2],
+                    )["status"], "created")
+                    self.assertEqual(rolls.publish(
+                        narrative_id="narrative_p0_active_b", expected_revision=0, title="公开活跃候选B",
+                        document=f"# 公开活跃候选B\n\n## 第一人称叙事\n\n## 来源账\n\n- event:{s2}\n- event:{s3}\n",
+                        arc_key="arc:p0-active-b", publication_status="collecting",
+                        query_cues=["共同议题"], source_event_ids=[s2, s3],
+                    )["status"], "created")
+                with Store(st.database) as store, store.transaction(immediate=True):
+                    store.conn.execute("DELETE FROM pipeline_arc_links")
+                    arc_linking.enqueue(store.conn, ev_act, evs.read(ev_act)["fingerprint"])
+
+                async def race_multi():
+                    entered, go = asyncio.Event(), asyncio.Event()
+                    async def decide(payload):
+                        self.assertEqual({c["arc_key"] for c in payload["candidate_arcs"]}, {"arc:p0-victim-a", "arc:p0-active-b"})
+                        entered.set()
+                        await go.wait()
+                        return {"action": "attach", "arc_key": "arc:p0-active-b", "reason": "belongs to active B"}
+                    t = asyncio.create_task(arc_linking.process(st, invoke_model=decide))
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    trigger_action(st, action, raw_v, raw_r, f"op-p0-multi-{action}")
+                    go.set()
+                    return await t
+
+                res = asyncio.run(race_multi())
+                self.assertEqual(res["status"], "unchanged")
+                self.assertEqual(res.get("reason"), "stale_candidates")
+                with Store(st.database, read_only=True) as store:
+                    qrow = dict(store.conn.execute("SELECT * FROM pipeline_arc_links WHERE event_id=?", (ev_act,)).fetchone())
+                    self.assertEqual(qrow["status"], "pending")
+                    self.assertEqual(qrow["candidate_json"], "[]")
+                    self.assertIsNone(store.conn.execute("SELECT 1 FROM fact_event_arc_links WHERE event_id=?", (ev_act,)).fetchone())
+                if action == "privacy_delete":
+                    assert_no_deleted_bytes(
+                        st,
+                        [secret_title, secret_entity, "narrative_p0_victim_a", "arc:p0-victim-a"],
+                        [secret_title, secret_entity, "arc:p0-victim-a"],
+                    )
+                # Next cycle recomputes with ONLY active B and attaches cleanly.
+                async def decide_clean(payload):
+                    self.assertEqual([c["arc_key"] for c in payload["candidate_arcs"]], ["arc:p0-active-b"])
+                    return {"action": "attach", "arc_key": "arc:p0-active-b", "reason": "clean attach"}
+                nxt = asyncio.run(arc_linking.process(st, invoke_model=decide_clean))
+                self.assertEqual(nxt["status"], "linked")
+                self.assertEqual(nxt["arc_key"], "arc:p0-active-b")
+                if action == "privacy_delete":
+                    assert_no_deleted_bytes(
+                        st,
+                        [secret_title, secret_entity, "narrative_p0_victim_a", "arc:p0-victim-a"],
+                        [secret_title, secret_entity, "arc:p0-victim-a"],
+                    )
+
+    def test_arc_linking_run_error_attributes_only_matching_active_task(self):
+        import asyncio
+        from serein import arc_linking
+        from serein.compat.narratives import narrative_transaction
+        from serein.source_lifecycle import record as record_lifecycle
+
+        def seed_queue(name):
+            sub = self.root / name
+            sub.mkdir()
+            st = Settings(sub / "main.db", sub / "search.db", writable=True, source_lifecycle=True)
+            initialize(st)
+            arch = raw_archive(st)
+            raw_e1 = arch.ingest([{"source_event_id": "re-e1", "source": FIRST, "text": CANARY,
+                                   "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_repl = arch.ingest([{"source_event_id": "re-repl", "source": FIRST, "text": "replacement text",
+                                     "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_e2 = arch.ingest([{"source_event_id": "re-e2", "source": "v4:elsewhere", "text": UNAFFECTED,
+                                   "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_s1 = arch.ingest([{"source_event_id": "re-s1", "source": "v4:elsewhere", "text": "seed1",
+                                   "role": "user", "session_id": "window"}])["items"][0]["id"]
+            raw_s2 = arch.ingest([{"source_event_id": "re-s2", "source": "v4:elsewhere", "text": "seed2",
+                                   "role": "user", "session_id": "window"}])["items"][0]["id"]
+            evs = Events(st.database)
+            items = evs.write_many([
+                {"type": "event", "title": "灯塔计划一", "body": f"推进灯塔计划 {DERIVED}", "recallable": True,
+                 "source_refs": [{"source_system": FIRST, "session_id": "window", "message_id": "re-e1",
+                                  "role": "user", "created_at": "2026-10-01T01:00:00Z", "content": CANARY, "binding_method": "test"}]},
+                {"type": "event", "title": "灯塔计划二", "body": f"无辜活跃任务二 {UNAFFECTED}", "recallable": True,
+                 "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "re-e2",
+                                  "role": "user", "created_at": "2026-10-01T02:00:00Z", "content": UNAFFECTED, "binding_method": "test"}]},
+                {"type": "event", "title": "种子一", "body": "种子一", "recallable": True,
+                 "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "re-s1",
+                                  "role": "user", "created_at": "2026-10-01T00:01:00Z", "content": "seed1", "binding_method": "test"}]},
+                {"type": "event", "title": "种子二", "body": "种子二", "recallable": True,
+                 "source_refs": [{"source_system": "v4:elsewhere", "session_id": "window", "message_id": "re-s2",
+                                  "role": "user", "created_at": "2026-10-01T00:02:00Z", "content": "seed2", "binding_method": "test"}]},
+            ])
+            e1, e2, s1, s2 = [i["item_id"] for i in items["items"]]
+            with narrative_transaction(st.database, write=True) as rolls:
+                self.assertEqual(rolls.publish(
+                    narrative_id="narrative_lighthouse", expected_revision=0, title="灯塔计划",
+                    document=f"# 灯塔计划\n\n## 第一人称叙事\n\n## 来源账\n\n- event:{s1}\n- event:{s2}\n",
+                    arc_key="arc:lighthouse", publication_status="collecting",
+                    query_cues=["灯塔计划"], source_event_ids=[s1, s2],
+                )["status"], "created")
+            arc_linking.initialize(st.database)
+            with Store(st.database) as store, store.transaction(immediate=True):
+                store.conn.execute("DELETE FROM pipeline_arc_links")
+                store.conn.execute(
+                    "INSERT INTO pipeline_arc_links(event_id,event_fingerprint,created_at,updated_at) VALUES (?,?,?,?)",
+                    (e1, evs.read(e1)["fingerprint"], "2026-10-01T01:00:00Z", "2026-10-01T01:00:00Z"),
+                )
+                store.conn.execute(
+                    "INSERT INTO pipeline_arc_links(event_id,event_fingerprint,created_at,updated_at) VALUES (?,?,?,?)",
+                    (e2, evs.read(e2)["fingerprint"], "2026-10-01T02:00:00Z", "2026-10-01T02:00:00Z"),
+                )
+            return st, e1, e2, raw_e1, raw_repl
+
+        async def run_one_iteration(st, model_side_effect):
+            async def stop_after_one(_sec):
+                raise asyncio.CancelledError()
+            with patch.object(arc_linking, "_model_decision", side_effect=model_side_effect), \
+                 patch("serein.arc_linking.asyncio.sleep", side_effect=stop_after_one):
+                try:
+                    await arc_linking.run(st)
+                except asyncio.CancelledError:
+                    pass
+
+        def snapshot_row(st, event_id):
+            with Store(st.database, read_only=True) as store:
+                row = store.conn.execute("SELECT * FROM pipeline_arc_links WHERE event_id=?", (event_id,)).fetchone()
+                return dict(row) if row else None
+
+        # 1. Active E1 real provider error -> ONLY E1 marked error, E2 untouched, queue continues to E2.
+        st, e1, e2, _r1, _rr = seed_queue("al_err_active")
+        e2_before = snapshot_row(st, e2)
+        async def fail_active(_s, event, _c, invoke_model=None):
+            self.assertEqual(event["id"], e1)
+            raise RuntimeError("upstream_timeout_e1")
+        asyncio.run(run_one_iteration(st, fail_active))
+        e1_after = snapshot_row(st, e1)
+        self.assertEqual(e1_after["status"], "error")
+        self.assertEqual(e1_after["attempts"], 1)
+        self.assertIn("upstream_timeout_e1", e1_after["error"])
+        self.assertEqual(snapshot_row(st, e2), e2_before)
+        # Queue still advances to E2 cleanly.
+        async def ok_e2(_payload):
+            return {"action": "attach", "arc_key": "arc:lighthouse", "reason": "ok"}
+        res_e2 = asyncio.run(arc_linking.process(st, invoke_model=ok_e2))
+        self.assertEqual(res_e2["event_id"], e2)
+        self.assertEqual(res_e2["status"], "linked")
+
+        # 2. E1 hide / supersede / privacy_delete during wait + provider exception -> NEVER blames E2!
+        for action in ("hide", "supersede", "privacy_delete"):
+            with self.subTest(action=action):
+                st, e1, e2, r1, rr = seed_queue(f"al_err_{action}")
+                e2_before = snapshot_row(st, e2)
+                async def fail_after_lifecycle(_s, event, _c, invoke_model=None):
+                    self.assertEqual(event["id"], e1)
+                    req = {"version": 1, "operation_id": f"op-err-{action}", "action": action,
+                           "source": FIRST, "source_event_id": "re-e1", "raw_id": r1}
+                    if action == "supersede":
+                        req.update(replacement_source_event_id="re-repl", replacement_raw_id=rr)
+                    record_lifecycle(st, req)
+                    raise RuntimeError(f"provider_error_{action}")
+                asyncio.run(run_one_iteration(st, fail_after_lifecycle))
+                self.assertIsNone(snapshot_row(st, e1))
+                self.assertEqual(snapshot_row(st, e2), e2_before)
+
+        # 3. E1 attempts/fingerprint concurrently updated during wait + provider exception -> neither E1's new task nor E2 mutated.
+        st, e1, e2, _r1, _rr = seed_queue("al_err_cas")
+        e2_before = snapshot_row(st, e2)
+        async def fail_after_cas_change(_s, event, _c, invoke_model=None):
+            self.assertEqual(event["id"], e1)
+            with Store(st.database) as store, store.transaction(immediate=True):
+                store.conn.execute(
+                    "UPDATE pipeline_arc_links SET event_fingerprint='new-fp-99', attempts=2 WHERE event_id=?",
+                    (e1,),
+                )
+            raise RuntimeError("stale_attempt_error")
+        asyncio.run(run_one_iteration(st, fail_after_cas_change))
+        e1_cas = snapshot_row(st, e1)
+        self.assertEqual(e1_cas["status"], "pending")
+        self.assertEqual(e1_cas["event_fingerprint"], "new-fp-99")
+        self.assertEqual(e1_cas["attempts"], 2)
+        self.assertEqual(e1_cas["error"], "")
+        self.assertEqual(snapshot_row(st, e2), e2_before)
+
+    def test_dream_vectors_handles_busy_index_lock_gracefully(self):
+        import asyncio
+        from datetime import datetime, timezone
+        import threading
+        from serein.compat.dream_vectors import DreamVectors
+        from serein.compat.dreams import Dreams
+        from serein.recall.index_safety import _lock as index_lock
+
+        self.create_scene("scene_dv_busy", UNAFFECTED, [("v4:elsewhere", "independent", UNAFFECTED)])
+        refresh_index(self.settings.database, self.settings.index, ["scene_dv_busy"])
+        stamp = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc).isoformat(timespec="seconds")
+        with Store(self.settings.database) as store, store.transaction(immediate=True):
+            for did, cue in (("dream_busy_get", "清晰繁忙线索甲"), ("dream_busy_claim", "清晰繁忙线索乙"), ("dream_busy_del", "清晰繁忙线索丙")):
+                Dreams.save_record(store, {
+                    "dream_id": did, "generated_at": stamp, "local_date": "2026-10-01",
+                    "ai_name": "AI", "dream_model": "fake", "core_affect": {"valence": 0.5, "arousal": 0.3},
+                    "recall_cues": [cue], "source_bucket_ids": ["scene_dv_busy"],
+                    "material_count": 1, "surfaced": False, "surfaced_at": None,
+                }, f"Dream body {did}")
+
+        st_emb = replace(self.settings, embedding={"endpoint": "http://127.0.0.1:9", "model": "fake-emb"})
+        dv = DreamVectors(st_emb)
+        dv.enabled = True
+        missing_idx = self.root / "busy_no_create.db"
+        dv_missing = DreamVectors(replace(st_emb, index=missing_idx))
+        dv_missing.enabled = True
+
+        class FakeEmb:
+            profile = {"model": "fake-emb"}
+            def documents(self, _texts):
+                return [[0.4, 0.5, 0.6]]
+
+        # Pre-seed vectors for claim & delete dreams while lock is free.
+        with patch.object(dv, "client", return_value=FakeEmb()):
+            self.assertEqual(asyncio.run(dv.generate_and_store("dream_busy_claim", "清晰繁忙线索乙")), [0.4, 0.5, 0.6])
+            self.assertEqual(asyncio.run(dv.generate_and_store("dream_busy_del", "清晰繁忙线索丙")), [0.4, 0.5, 0.6])
+
+        # Hold index_lock in another thread to simulate concurrent indexing / privacy_delete.
+        lock_ready = threading.Event()
+        lock_release = threading.Event()
+        def hold_lock():
+            with index_lock(self.settings.database):
+                lock_ready.set()
+                lock_release.wait(timeout=15)
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        self.assertTrue(lock_ready.wait(timeout=5))
+        try:
+            # 1. generate_and_store on missing index returns None and does NOT create file/table.
+            with patch.object(dv_missing, "client", return_value=FakeEmb()):
+                self.assertIsNone(asyncio.run(dv_missing.generate_and_store("dream_busy_get", "清晰繁忙线索甲")))
+            self.assertFalse(missing_idx.exists())
+
+            # 2. get_embedding returns None and _cue_score degrades cleanly to text_score without crashing.
+            dreams_eng = Dreams(st_emb)
+            with patch.object(dv, "client", return_value=FakeEmb()):
+                self.assertIsNone(asyncio.run(dv.get_embedding("dream_busy_get")))
+                with Store(self.settings.database, read_only=True) as store:
+                    rec_get = Dreams.record(store.conn.execute("SELECT * FROM historical_works WHERE id='dream_busy_get'").fetchone())
+                score = asyncio.run(dreams_eng._cue_score(rec_get, "清晰繁忙线索甲", [0.4, 0.5, 0.6], dv))
+                self.assertGreaterEqual(score, 0.9)
+
+            # 3. delete_embedding returns False without raising RuntimeError.
+            self.assertFalse(dv.delete_embedding("dream_busy_claim"))
+
+            # 4. Dreams.claim_surface(retain=False) succeeds and returns Dream text even while index_lock is busy!
+            with Store(self.settings.database, read_only=True) as store:
+                rec_claim = Dreams.record(store.conn.execute("SELECT * FROM historical_works WHERE id='dream_busy_claim'").fetchone())
+            claimed = dreams_eng.claim_surface(rec_claim, retain=False, embedding_engine=dv)
+            self.assertEqual(claimed["status"], "injected")
+            self.assertIn("Dream body dream_busy_claim", claimed["text"])
+            # Even with orphan cache row still in index, get_embedding MUST return None once deleted in main DB.
+            self.assertIsNone(asyncio.run(dv.get_embedding("dream_busy_claim")))
+
+            # 5. Dreams._delete_record completes cleanly without raising RuntimeError.
+            with Store(self.settings.database, read_only=True) as store:
+                rec_del = Dreams.record(store.conn.execute("SELECT * FROM historical_works WHERE id='dream_busy_del'").fetchone())
+            dreams_eng._delete_record(rec_del, "manual_forget", embedding_engine=dv)
+            self.assertIsNone(asyncio.run(dv.get_embedding("dream_busy_del")))
+
+            # 6. privacy_delete busy index_lock HTTP 503 contract remains unchanged!
+            client = self.client()
+            resp_503 = self.post(client, "privacy_delete", operation_id="op-dv-busy-503")
+            self.assertEqual(resp_503.status_code, 503)
+        finally:
+            lock_release.set()
+            holder.join(timeout=5)
+
+        # 7. Once lock is released, normal active generate / cache hit / delete works cleanly, and real model error is NOT swallowed.
+        with patch.object(dv, "client", return_value=FakeEmb()):
+            self.assertEqual(asyncio.run(dv.get_embedding("dream_busy_get")), [0.4, 0.5, 0.6])
+            self.assertTrue(dv.delete_embedding("dream_busy_get"))
+        class RealFailEmb:
+            profile = {"model": "other-model"}
+            def documents(self, _texts):
+                raise RuntimeError("real_model_crash")
+        with patch.object(dv, "client", return_value=RealFailEmb()):
+            with self.assertRaisesRegex(RuntimeError, "real_model_crash"):
+                asyncio.run(dv.get_embedding("dream_busy_get"))
+
+    def test_dream_vectors_hide_and_supersede_logical_hiding_contract(self):
+        import asyncio
+        from datetime import datetime, timezone
+        from serein.compat.dream_vectors import DreamVectors
+        from serein.compat.dreams import Dreams
+
+        for action in ("hide", "supersede"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.create_scene("scene_dv_lh", f"Hidden dream source {DERIVED}", [(FIRST, "original", CANARY)])
+                refresh_index(self.settings.database, self.settings.index, ["scene_dv_lh"])
+                stamp = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc).isoformat(timespec="seconds")
+                dream_id = f"dream_logical_{action}"
+                with Store(self.settings.database) as store, store.transaction(immediate=True):
+                    Dreams.save_record(store, {
+                        "dream_id": dream_id, "generated_at": stamp, "local_date": "2026-10-01",
+                        "ai_name": "AI", "dream_model": "fake", "core_affect": {"valence": 0.5, "arousal": 0.3},
+                        "recall_cues": ["逻辑隐藏梦境线索"], "source_bucket_ids": ["scene_dv_lh"],
+                        "material_count": 1, "surfaced": False, "surfaced_at": None,
+                    }, f"Logical hidden body {DERIVED}")
+                st_emb = replace(self.settings, embedding={"endpoint": "http://127.0.0.1:9", "model": "fake-emb"})
+                dv = DreamVectors(st_emb)
+                dv.enabled = True
+                class FakeEmb:
+                    profile = {"model": "fake-emb"}
+                    def documents(self, _texts): return [[0.912345, 0.187654, 0.246813]]
+                with patch.object(dv, "client", return_value=FakeEmb()):
+                    self.assertEqual(asyncio.run(dv.get_embedding(dream_id)), [0.912345, 0.187654, 0.246813])
+
+                client = self.client()
+                self.assertEqual(self.post(client, action, operation_id=f"op-lh-{action}").status_code, 200)
+                # 1. Physical cache row may remain after hide/supersede, but get_embedding MUST return None.
+                with closing(sqlite3.connect(self.settings.index)) as conn:
+                    self.assertIsNotNone(conn.execute("SELECT 1 FROM dream_vectors WHERE id=?", (dream_id,)).fetchone())
+                self.assertIsNone(asyncio.run(dv.get_embedding(dream_id)))
+                # 2. DreamEngine and HTTP APIs do not consume or leak the hidden/superseded dream.
+                dreams_eng = Dreams(st_emb)
+                self.assertEqual(dreams_eng.list_records(), [])
+                self.assertEqual(client.get("/api/dreams", headers=AUTH).json()["records"], [])
+                self.assertEqual(client.get(f"/api/dreams/{dream_id}", headers=AUTH).status_code, 404)
+                # 3. Subsequent privacy_delete atomically purges the physical dream_vectors row and vector bytes.
+                self.assertEqual(self.post(client, "privacy_delete", operation_id=f"op-lh-pdel-{action}").status_code, 200)
+                with closing(sqlite3.connect(self.settings.index)) as conn:
+                    self.assertIsNone(conn.execute("SELECT 1 FROM dream_vectors WHERE id=?", (dream_id,)).fetchone())
+                index_bytes = self.settings.index.read_bytes()
+                self.assertNotIn(b"0.912345", index_bytes)
+                self.assertNotIn(b"0.187654", index_bytes)
+
+
 
 
