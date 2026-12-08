@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from ..core.source_state import ensure_tombstone_trigger, raw_lifecycle
 from ..core.store import Store, encode
 from .companion import source_config, database_path
 
@@ -44,10 +45,14 @@ def import_originals(database, source):
     if not source['path']:return {'inserted':0,'duplicate':0,'held':[], 'messages':0}
     inserted=duplicate=0;held=[];sha=hashlib.sha256();count=0
     with Store(database) as store,store.transaction(immediate=True):
+        ensure_tombstone_trigger(store.conn)
         store.conn.execute('CREATE TABLE IF NOT EXISTS raw_processing(raw_id INTEGER PRIMARY KEY,operation_id TEXT NOT NULL,outcome TEXT NOT NULL)')
         has_fts=store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='raw_events_fts'").fetchone()
         for row in read_rows(source['path']):
             sha.update(encode(row).encode('utf-8'));count+=1
+            if raw_lifecycle(store.conn, row['source'], row['source_event_id']) == 'tombstoned':
+                held.append({'old_id': row['id'], 'reason': 'source_tombstoned'})
+                continue
             matches=store.conn.execute("SELECT * FROM raw_events WHERE source=? AND (event_hash=? OR (source_event_id!='' AND source_event_id=?))",
                 (row['source'],row['event_hash'],row['source_event_id'])).fetchall()
             if matches:

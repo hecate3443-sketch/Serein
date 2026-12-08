@@ -7,6 +7,7 @@ import logging
 import re
 import httpx
 from .imports import initialize_imports
+from .core.source_state import active_document_clause, is_document_active
 from .core.store import Store, digest
 from .deployment import identity, task_model, read_settings
 from .tagging_entities import VERSION, snapshot, prompt_materials, validate
@@ -63,6 +64,8 @@ def tagging_failure(error):
 
 async def tag_one(database,job):
     with Store(database,read_only=True) as store:
+        if not is_document_active(store.conn, job['document_id']):
+            return
         doc=store.read(job['document_id'])
         materials,stamp=snapshot(store,doc) if doc else ([], '')
     if doc and doc['metadata'].get('legacy_tagging_pending'):return
@@ -101,6 +104,8 @@ async def tag_one(database,job):
             entities,rejected=validate(output.get('entities'),sent_materials)
             cues=validate_cues(output.get('cues'),blocked_names) if generate_cues else None
             with Store(database) as store,store.transaction(immediate=True):
+                if not is_document_active(store.conn, doc['id']):
+                    return
                 current=store.read(doc['id'])
                 if (not current or current['revision']!=doc['revision'] or current['lifecycle']!='active'
                         or snapshot(store,current)[1]!=stamp):
@@ -120,7 +125,9 @@ async def tag_one(database,job):
         except Exception as exc:
             status='failed'  # A completed or timed-out request may already be billed.
             error=tagging_failure(exc)+'；原文已保留，可重试'
-    with Store(database) as store:
+    with Store(database) as store,store.transaction(immediate=True):
+        if not is_document_active(store.conn, job['document_id']):
+            return
         store.conn.execute('UPDATE import_tag_jobs SET status=?,attempts=attempts+1,error=? WHERE document_id=? AND body_hash=?',
             (status,error,job['document_id'],job['body_hash']))
         if status=='done':
@@ -131,8 +138,11 @@ async def process(database):
     initialize_imports(database)
     if not task_model(database,'operit_tagging'):return
     with Store(database) as store:
-        changed=store.conn.execute('SELECT document_id FROM tagging_outbox ORDER BY rowid LIMIT 100').fetchall()
+        active_doc = active_document_clause(store.conn, 'document_id')
+        changed=store.conn.execute(f'SELECT document_id FROM tagging_outbox WHERE {active_doc} ORDER BY rowid LIMIT 100').fetchall()
         for row in changed:
+            if not is_document_active(store.conn, row[0]):
+                continue
             doc=store.read(row[0])
             if not doc or doc['kind'] not in ('scene','event') or doc['lifecycle']!='active':
                 store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(row[0],));continue
@@ -154,8 +164,9 @@ async def process(database):
                 "OR (import_tag_jobs.status='done' AND ?)",(doc['id'],stamp,missing_cues))
             store.conn.execute('DELETE FROM tagging_outbox WHERE document_id=?',(doc['id'],))
     with Store(database,read_only=True) as store:
-        jobs=[dict(row) for row in store.conn.execute("SELECT j.* FROM import_tag_jobs j LEFT JOIN file_imports f ON f.id=j.upload_id "
-             "WHERE j.status='pending' AND (j.upload_id='' OR f.cursor=COALESCE(json_extract(f.payload_json,'$.total'),json_array_length(f.payload_json,'$.entries'))) ORDER BY j.rowid LIMIT 2")]
+        active_doc = active_document_clause(store.conn, 'j.document_id')
+        jobs=[dict(row) for row in store.conn.execute(f"SELECT j.* FROM import_tag_jobs j LEFT JOIN file_imports f ON f.id=j.upload_id "
+             f"WHERE j.status='pending' AND {active_doc} AND (j.upload_id='' OR f.cursor=COALESCE(json_extract(f.payload_json,'$.total'),json_array_length(f.payload_json,'$.entries'))) ORDER BY j.rowid LIMIT 2")]
     await asyncio.gather(*(tag_one(database,job) for job in jobs))
 
 

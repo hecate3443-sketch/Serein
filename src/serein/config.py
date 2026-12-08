@@ -17,6 +17,7 @@ class Settings:
     reranker: dict = field(default_factory=dict, repr=False)
     background: dict = field(default_factory=dict, repr=False)
     mcp_tools: list[str] | None = None
+    source_lifecycle: bool = False
 
 
 def load_settings(path):
@@ -39,8 +40,9 @@ def load_settings(path):
         if not isinstance(options, dict) or type(options.get("enabled", False)) is not bool:
             raise ValueError(f"Extension {name} requires a table with a boolean enabled setting")
     runtime = raw.get("runtime", {})
-    if runtime.keys() - {"writable"} or type(runtime.get("writable", False)) is not bool:
-        raise ValueError("runtime supports a boolean writable setting")
+    runtime_options = {"writable", "source_lifecycle"}
+    if runtime.keys() - runtime_options or any(type(runtime.get(key, False)) is not bool for key in runtime_options):
+        raise ValueError("runtime supports boolean writable and source_lifecycle settings")
     source = raw.get("source", {})
     if source:
         if source.keys() - {"database", "session_ids", "system"} or not all(k in source for k in ("database", "session_ids", "system")):
@@ -72,4 +74,5 @@ def load_settings(path):
         (not isinstance(mcp['tools'],list) or any(not isinstance(t,str) for t in mcp['tools']))):
         raise ValueError('mcp.tools must be an explicit list of tool names')
     return Settings(location(storage["database"]), location(storage["index"]) if storage.get("index") else None,
-                    extensions, runtime.get("writable", False), source, embedding, recall, reranker, background, mcp.get('tools'))
+                    extensions, runtime.get("writable", False), source, embedding, recall, reranker, background, mcp.get('tools'),
+                    runtime.get('source_lifecycle', False))

@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+from ..core.source_state import active_raw_table, document_lifecycle
 from ..core.store import Store, Conflict, encode, digest, now
 from ..deployment import identity, task_model, read_settings
 from .pipeline_limits import blocks, routing_blocks, frames_with_lookahead, settlement_window, allowed_ids
@@ -136,7 +137,7 @@ def image_source_messages(database,messages):
         with Store(database,read_only=True) as store:
             for offset in range(0,len(raw_ids),400):
                 chunk=raw_ids[offset:offset+400];marks=','.join('?' for _ in chunk)
-                for row in store.conn.execute('SELECT * FROM raw_events WHERE id IN ('+marks+')',chunk):
+                for row in store.conn.execute('SELECT * FROM lifecycle_active_raw_events WHERE id IN ('+marks+')',chunk):
                     hydrated[row['id']]=message(row)
     return [hydrated[int(item['id'])] for item in messages]
 
@@ -155,7 +156,7 @@ QUEUE_ORDER="COALESCE(json_extract(b.input_json,'$.queue_order'),b.rowid),COALES
 
 def pending_session_messages(conn, source, session, filters):
     page_size = 48
-    query = ('SELECT r.* FROM raw_events r WHERE source=? AND session_id=? '
+    query = ('SELECT r.* FROM lifecycle_active_raw_events r WHERE source=? AND session_id=? '
              'AND NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)' + filters)
     after = None
     while True:
@@ -202,7 +203,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                     except RoutingRecoveryError as error:
                         old_data['routing_evidence_error']=str(error)
                     old_data['recent']=[task_message(row) for row in store.conn.execute(
-                        'SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',
+                        'SELECT * FROM lifecycle_active_raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',
                         (first['source'],first['original_session_id'],first['id'],first['created_at']))][::-1]
                     store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(old_data),old['id']))
                     return {**dict(old),'input_json':encode(old_data)}
@@ -260,7 +261,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
             complete_upload=" AND (json_extract(r.metadata_json,'$.import_upload_id') IS NULL OR json_extract(r.metadata_json,'$.import_upload_id') IN (SELECT id FROM file_imports WHERE cursor=COALESCE(json_extract(payload_json,'$.total'),json_array_length(payload_json,'$.entries'))))"
         import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
         import_boundary+=pending_materials.reservation_clause()
-        scopes=store.conn.execute('SELECT r.source,r.session_id FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+complete_upload+import_boundary+' ORDER BY r.id')
+        scopes=store.conn.execute('SELECT r.source,r.session_id FROM lifecycle_active_raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)'+complete_upload+import_boundary+' ORDER BY r.id')
         visited = set()
         for source,session in scopes:
             if (source, session) in visited:continue
@@ -300,7 +301,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                     except RoutingRecoveryError as error:
                         tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                         routing_error=str(error)
-                recent=[task_message(row) for row in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,eligible[0]['id'],eligible[0]['created_at']))][::-1]
+                recent=[task_message(row) for row in store.conn.execute('SELECT * FROM lifecycle_active_raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,eligible[0]['id'],eligible[0]['created_at']))][::-1]
                 data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
                 if routing_error:data['routing_evidence_error']=routing_error
                 key='pipeline:'+digest(encode(data))
@@ -586,9 +587,12 @@ def candidates(database,track_ids,*,overflow_out=None):
     """Load every active leaf for a Track, or fail closed before reading sources."""
     result=[]
     with Store(database,read_only=True) as store:
+        raw_table = active_raw_table(store.conn)
         for track in track_ids:
-            rows=store.conn.execute("SELECT e.* FROM pipeline_track_events p JOIN fact_events e ON e.item_id=p.event_id "
-                "WHERE p.track_id=? AND e.status='active' ORDER BY julianday(e.created_at),e.item_id",(track,)).fetchall()
+            rows = [row for row in store.conn.execute(
+                "SELECT e.* FROM pipeline_track_events p JOIN fact_events e ON e.item_id=p.event_id "
+                "WHERE p.track_id=? AND e.status='active' ORDER BY julianday(e.created_at),e.item_id", (track,))
+                if document_lifecycle(store.conn, row['item_id']) == 'active']
             if len(rows)>EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK:
                 overflow={'track_id':track,'eligible_active_leaf_count':len(rows),
                           'limit':EVENT_CURATOR_MAX_ACTIVE_LEAVES_PER_TRACK,
@@ -603,7 +607,7 @@ def candidates(database,track_ids,*,overflow_out=None):
                 # source/event-id index instead of scanning the source per ref.
                 raw_by_key={}
                 if any(ref['message_id'] for ref in refs):
-                    for raw in store.conn.execute('SELECT r.* FROM fact_event_sources s JOIN raw_events r '
+                    for raw in store.conn.execute(f'SELECT r.* FROM fact_event_sources s JOIN {raw_table} r '
                             'ON r.source=s.source_system AND r.session_id=s.session_id AND r.source_event_id=s.message_id '
                             "WHERE s.item_id=? AND r.source_event_id!=''",(row['item_id'],)):
                         raw_by_key[(raw['source'],raw['session_id'],raw['source_event_id'])]=raw
@@ -611,7 +615,7 @@ def candidates(database,track_ids,*,overflow_out=None):
                 for ref in refs:
                     # Legacy empty IDs are not unique; retain their first-row lookup.
                     raw=(raw_by_key.get(source_key(ref)) if ref['message_id'] else
-                         store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND source_event_id=?',source_key(ref)).fetchone())
+                         store.conn.execute(f'SELECT * FROM {raw_table} WHERE source=? AND session_id=? AND source_event_id=?',source_key(ref)).fetchone())
                     originals.append(task_message(raw) if raw else task_message({'id':-int(digest(encode(source_key(ref)))[:12],16),'source':ref['source_system'],'source_event_id':ref['message_id'],'session_id':ref['session_id'],'role':ref['role'],'text':ref['content'],'created_at':ref['created_at']}))
                 detail=store.conn.execute('SELECT details_json FROM pipeline_event_details WHERE event_id=?',(row['item_id'],)).fetchone()
                 details=json.loads(detail[0]) if detail else {}
@@ -915,7 +919,7 @@ def request_for(database,batch,role,**fields):
             request['active_tracks']=select(request['active_tracks'],request['messages'],request['recent_context'],data.get('input_policy',{}))
             with Store(database,read_only=True) as store:
                 source_hashes={str(m['id']):row[0] for m in request['messages']
-                    if (row:=store.conn.execute('SELECT event_hash FROM raw_events WHERE id=?',(m['id'],)).fetchone())}
+                    if (row:=store.conn.execute('SELECT event_hash FROM lifecycle_active_raw_events WHERE id=?',(m['id'],)).fetchone())}
             request['routing_frame']={'source_message_ids':[m['id'] for m in request['messages']],
                 'source_hashes':source_hashes,'source_hashes_sha256':digest(encode(source_hashes)),'messages_sha256':digest(encode(request['messages'])),
                 'pre_tracks_sha256':digest(encode(request['active_tracks'])),
@@ -1150,6 +1154,10 @@ def validate(request,output):
 def record_attempt(database,job_id,output,error='',*,model=None,prompt_chars=None):
     if not isinstance(output,str):output=encode(output)
     with Store(database) as store,store.transaction(immediate=True):
+        if store.conn.execute(
+                "SELECT 1 FROM pipeline_batches WHERE status='superseded_source_lifecycle' "
+                "AND substr(?,1,length(id)+1)=id||':'", (job_id,)).fetchone():
+            return
         number=store.conn.execute('SELECT count(*) FROM pipeline_attempts WHERE job_id=?',(job_id,)).fetchone()[0]+1
         store.conn.execute('INSERT INTO pipeline_attempts(job_id,attempt,created_at,output_text,error,model,prompt_chars) VALUES (?,?,?,?,?,?,?)',
             (job_id,number,now(),output[:2_000_000],error[:1000],model,prompt_chars))
@@ -1250,6 +1258,8 @@ def _submit(database,job_id,output):
         row=store.conn.execute('SELECT j.*,b.status FROM pipeline_jobs j JOIN pipeline_batches b ON b.id=j.batch_id WHERE j.id=?',(job_id,)).fetchone()
         if row is None:raise ValueError('Unknown pipeline job')
         frozen_request=row['request_json'];existing_output=row['output_json'];status=row['status']
+        if status == 'superseded_source_lifecycle':
+            raise Conflict('Pipeline source lifecycle changed; request a new task')
     request=hydrate_request_images(database,row['batch_id'],json.loads(frozen_request))
     if request['role'] not in ROLES:
         raise ValueError('This pipeline stage is retired; request the next task')
@@ -1635,7 +1645,7 @@ def extend_track_context(database,component,context_request,*,curator=False):
     # Read at most six prior routed ownership units from the declared Track.
     scopes=list({(m['source'],m['original_session_id']) for m in component['context_messages']})
     with Store(database,read_only=True) as store:
-        rows=store.conn.execute('SELECT r.* FROM pipeline_routes p JOIN raw_events r ON r.id=p.raw_id WHERE r.id<? '
+        rows=store.conn.execute('SELECT r.* FROM pipeline_routes p JOIN lifecycle_active_raw_events r ON r.id=p.raw_id WHERE r.id<? '
             'AND EXISTS (SELECT 1 FROM json_each(?) s WHERE r.source=json_extract(s.value,\'$[0]\') '
             'AND r.session_id=json_extract(s.value,\'$[1]\')) '
             'AND (json_extract(p.route_json,\'$.primary_track_id\')=? OR EXISTS (SELECT 1 FROM json_each(p.route_json,\'$.context_track_ids\') WHERE value=?)) '
@@ -2148,7 +2158,7 @@ async def _flush_routes_frozen(database):
         import_boundary=" AND NOT EXISTS (SELECT 1 FROM pipeline_import_boundaries b WHERE b.upload_id=json_extract(r.metadata_json,'$.import_upload_id') AND b.released=0)"
         import_boundary+=pending_materials.reservation_clause()
         # Read cached rows too, so filtering never invents a different unit start.
-        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+upload+import_boundary+' ORDER BY r.id')]
+        rows=[task_message(r) for r in store.conn.execute("SELECT r.* FROM lifecycle_active_raw_events r WHERE NOT EXISTS (SELECT 1 FROM raw_processing p WHERE p.raw_id=r.id)"+upload+import_boundary+' ORDER BY r.id')]
         cached={row[0] for row in store.conn.execute('SELECT raw_id FROM pipeline_routes UNION SELECT raw_id FROM pipeline_route_provenance')}
     for batch in frozen:
         detail=json.loads(batch['result_json'] or '{}')
@@ -2183,7 +2193,7 @@ async def _flush_routes_frozen(database):
                 except RoutingRecoveryError as error:
                     tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                     routing_error=str(error)
-            recent=[task_message(r) for r in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,messages[0]['id'],messages[0]['created_at']))][::-1]
+            recent=[task_message(r) for r in store.conn.execute('SELECT * FROM lifecycle_active_raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,messages[0]['id'],messages[0]['created_at']))][::-1]
             data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':config['policy'],'routing_messages':messages,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'recent':recent,'day':current.astimezone(TZ).date().isoformat()}
             if routing_error:data['routing_evidence_error']=routing_error
             key='route:'+digest(encode(data));batch={'id':key,'scope':scope,'input_json':encode(data)}

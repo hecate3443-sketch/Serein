@@ -21,6 +21,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .evidence import normalize_evidence_ref
+from ...core.source_state import active_document_clause, raw_lifecycle
 
 
 SCHEMA_VERSION = "fact-event-v1"
@@ -651,12 +652,14 @@ class FactEventStore:
             return []
         self._init_db()
         with closing(self._connect()) as conn:
+            active_event = active_document_clause(conn, "events.item_id")
             rows = conn.execute(
-                """
+                f"""
                 SELECT links.event_id, links.event_fingerprint, links.linked_at
                 FROM fact_event_arc_links AS links
                 JOIN fact_events AS events ON events.item_id=links.event_id
                 WHERE links.arc_key=? AND events.item_type='event' AND events.status='active'
+                  AND {active_event}
                 ORDER BY events.source_ended_at ASC, links.event_id ASC
                 """,
                 (safe_key,),
@@ -675,12 +678,14 @@ class FactEventStore:
             return {}
         self._init_db()
         with closing(self._connect()) as conn:
+            active_event = active_document_clause(conn, "events.item_id")
             rows = conn.execute(
-                """
+                f"""
                 SELECT links.arc_key, COUNT(*) AS count
                 FROM fact_event_arc_links AS links
                 JOIN fact_events AS events ON events.item_id=links.event_id
                 WHERE events.item_type='event' AND events.status='active'
+                  AND {active_event}
                 GROUP BY links.arc_key
                 """
             ).fetchall()
@@ -763,10 +768,11 @@ class FactEventStore:
             }
         self._init_db()
         with closing(self._connect()) as conn:
+            active_doc = active_document_clause(conn, "item_id")
             rows = {
                 str(row["item_id"]): row
                 for row in conn.execute(
-                    f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in ids)})",
+                    f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in ids)}) AND {active_doc}",
                     ids,
                 ).fetchall()
             }
@@ -788,7 +794,7 @@ class FactEventStore:
                 str(row["item_id"]): row
                 for row in (
                     conn.execute(
-                        f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in resolved_ids)})",
+                        f"SELECT * FROM fact_events WHERE item_id IN ({','.join('?' for _ in resolved_ids)}) AND {active_doc}",
                         resolved_ids,
                     ).fetchall()
                     if resolved_ids
@@ -874,6 +880,7 @@ class FactEventStore:
         self._init_db()
         candidate_ids: set[str] = set()
         with closing(self._connect()) as conn:
+            active_event = active_document_clause(conn, "event.item_id")
             for offset in range(0, len(source_keys), SOURCE_KEY_LOOKUP_SQL_CHUNK):
                 chunk = source_keys[offset : offset + SOURCE_KEY_LOOKUP_SQL_CHUNK]
                 values_sql = ",".join("(?,?,?)" for _ in chunk)
@@ -892,6 +899,7 @@ class FactEventStore:
                      AND source.message_id=query_key.message_id
                     JOIN fact_events AS event ON event.item_id=source.item_id
                     WHERE event.item_type='event' AND event.status='active'
+                      AND {active_event}
                     ORDER BY event.source_ended_at DESC,
                              event.created_at DESC,
                              event.item_id DESC
@@ -1138,14 +1146,20 @@ class FactEventStore:
 
         supersedes_id = item["supersedes_item_id"]
         if supersedes_id:
+            active_doc = active_document_clause(conn, "item_id")
             previous = conn.execute(
-                "SELECT item_type, status FROM fact_events WHERE item_id=?",
+                f"SELECT item_type, status FROM fact_events WHERE item_id=? AND {active_doc}",
                 (supersedes_id,),
             ).fetchone()
-            if previous is None:
+            if previous is None or str(previous["status"]) == "tombstoned":
                 return {"status": "rejected", "error": "supersedes item not found"}
             if str(previous["item_type"]) != item["item_type"]:
                 return {"status": "rejected", "error": "supersedes item type mismatch"}
+        if any(
+            raw_lifecycle(conn, ref["source_system"], ref["message_id"]) != "active"
+            for ref in item["source_refs"]
+        ):
+            return {"status": "rejected", "error": "source is unavailable"}
 
         conn.execute(
             """
@@ -1225,7 +1239,8 @@ class FactEventStore:
         if not os.path.exists(self.db_path):
             return None
         with closing(self._connect()) as conn:
-            row = conn.execute("SELECT * FROM fact_events WHERE item_id=?", (safe_id,)).fetchone()
+            active_doc = active_document_clause(conn, "item_id")
+            row = conn.execute(f"SELECT * FROM fact_events WHERE item_id=? AND {active_doc}", (safe_id,)).fetchone()
             return self._row_payload(conn, row, include_sources=include_sources) if row else None
 
     def replacement_family(self, item_id: str) -> dict[str, Any]:
@@ -1253,8 +1268,9 @@ class FactEventStore:
         conn: sqlite3.Connection,
         item_id: str,
     ) -> dict[str, Any]:
+        active_doc = active_document_clause(conn, "item_id")
         rows = conn.execute(
-            "SELECT item_id, status, supersedes_item_id FROM fact_events"
+            f"SELECT item_id, status, supersedes_item_id FROM fact_events WHERE {active_doc}"
         ).fetchall()
         by_id = {str(row["item_id"]): row for row in rows}
         if item_id not in by_id:
@@ -1415,8 +1431,9 @@ class FactEventStore:
                 "OR INSTR(normalized_search_text(body), normalized_search_text(?)) > 0)"
             )
             params.extend([safe_query, safe_query])
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with closing(self._connect()) as conn:
+            clauses.append(active_document_clause(conn, "fact_events.item_id"))
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
             count = int(conn.execute(f"SELECT COUNT(*) FROM fact_events{where}", params).fetchone()[0])
             rows = conn.execute(
                 f"""
@@ -1491,6 +1508,18 @@ class FactEventStore:
         if candidate["fingerprint"] == str(current["fingerprint"]):
             now = _now()
             with closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                active_doc = active_document_clause(conn, "item_id")
+                row = conn.execute(
+                    f"SELECT status FROM fact_events WHERE item_id=? AND {active_doc}",
+                    (str(current["item_id"]),),
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    raise ValueError("item not found")
+                if str(row["status"]) not in {"active", "archived"}:
+                    conn.rollback()
+                    raise ValueError("only active or archived items may be revised")
                 conn.execute(
                     """
                     UPDATE fact_events
@@ -1571,13 +1600,14 @@ class FactEventStore:
         with closing(self._connect()) as conn:
             if apply:
                 conn.execute("BEGIN IMMEDIATE")
+            active_doc = active_document_clause(conn, "item_id")
             checked: list[dict[str, Any]] = []
             for item_id, fingerprint, value in normalized:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT item_id, fingerprint, item_type, status, recallable
                     FROM fact_events
-                    WHERE item_id=?
+                    WHERE item_id=? AND {active_doc}
                     """,
                     (item_id,),
                 ).fetchone()
@@ -1632,6 +1662,18 @@ class FactEventStore:
             raise ValueError("only active or archived items may change status")
         now = _now()
         with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active_doc = active_document_clause(conn, "item_id")
+            row = conn.execute(
+                f"SELECT status FROM fact_events WHERE item_id=? AND {active_doc}",
+                (safe_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                raise ValueError("item not found")
+            if str(row["status"]) not in {"active", "archived"}:
+                conn.rollback()
+                raise ValueError("only active or archived items may change status")
             conn.execute(
                 "UPDATE fact_events SET status=?, updated_at=? WHERE item_id=?",
                 (target, now, safe_id),
@@ -1651,8 +1693,9 @@ class FactEventStore:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                active_doc = active_document_clause(conn, "item_id")
                 current = conn.execute(
-                    "SELECT item_id, item_type FROM fact_events WHERE item_id=?",
+                    f"SELECT item_id, item_type FROM fact_events WHERE item_id=? AND {active_doc}",
                     (safe_id,),
                 ).fetchone()
                 if current is None:
@@ -1735,8 +1778,9 @@ class FactEventStore:
         now = _now()
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            active_doc = active_document_clause(conn, "item_id")
             rows = conn.execute(
-                f"SELECT item_id FROM fact_events WHERE item_id IN ({placeholders}) AND status='active'",
+                f"SELECT item_id FROM fact_events WHERE item_id IN ({placeholders}) AND status='active' AND {active_doc}",
                 ids,
             ).fetchall()
             found = [str(row["item_id"]) for row in rows]
@@ -1765,9 +1809,10 @@ class FactEventStore:
         groups: list[dict[str, Any]] = []
         skipped: list[dict[str, str]] = []
         with closing(self._connect()) as conn:
+            active_doc = active_document_clause(conn, "item_id")
             for item_id in ids:
                 current = conn.execute(
-                    "SELECT * FROM fact_events WHERE item_id=? AND item_type='fact'",
+                    f"SELECT * FROM fact_events WHERE item_id=? AND item_type='fact' AND {active_doc}",
                     (item_id,),
                 ).fetchone()
                 if current is None:
@@ -1777,10 +1822,10 @@ class FactEventStore:
                     skipped.append({"item_id": item_id, "reason": "meal_fact"})
                     continue
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM fact_events
                     WHERE item_type='fact' AND status='active' AND item_id<>?
-                      AND fact_type<>'meal'
+                      AND fact_type<>'meal' AND {active_doc}
                     ORDER BY
                         CASE WHEN fact_type<>'' AND fact_type=? THEN 0 ELSE 1 END,
                         CASE WHEN atomic_question<>'' AND atomic_question=? THEN 0 ELSE 1 END,
@@ -1825,11 +1870,12 @@ class FactEventStore:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                active_doc = active_document_clause(conn, "item_id")
                 for index, raw in enumerate(raw_proposals):
                     try:
                         proposal = _normalize_relation_proposal(raw)
                         rows = conn.execute(
-                            "SELECT item_id, item_type FROM fact_events WHERE item_id IN (?, ?)",
+                            f"SELECT item_id, item_type FROM fact_events WHERE item_id IN (?, ?) AND {active_doc}",
                             (proposal["new_fact_id"], proposal["candidate_fact_id"]),
                         ).fetchall()
                         if len(rows) != 2 or any(str(row["item_type"]) != "fact" for row in rows):
@@ -1932,9 +1978,12 @@ class FactEventStore:
         if safe_status != "all" and safe_status not in FACT_RELATION_STATUSES:
             raise ValueError("unsupported proposal status")
         safe_limit = max(1, min(500, int(limit or 100)))
-        where = "" if safe_status == "all" else " WHERE p.status=?"
         params: list[Any] = [] if safe_status == "all" else [safe_status]
         with closing(self._connect()) as conn:
+            clauses = [] if safe_status == "all" else ["p.status=?"]
+            clauses.append(active_document_clause(conn, "n.item_id"))
+            clauses.append(active_document_clause(conn, "c.item_id"))
+            where = " WHERE " + " AND ".join(clauses)
             rows = conn.execute(
                 f"""
                 SELECT p.*, n.body AS new_fact_body, c.body AS candidate_fact_body
@@ -1984,8 +2033,9 @@ class FactEventStore:
         archived: list[str] = []
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            active_doc = active_document_clause(conn, "item_id")
             rows = conn.execute(
-                "SELECT item_id FROM fact_events WHERE item_type='event' AND status='active'"
+                f"SELECT item_id FROM fact_events WHERE item_type='event' AND status='active' AND {active_doc}"
             ).fetchall()
             for row in rows:
                 item_id = str(row["item_id"])

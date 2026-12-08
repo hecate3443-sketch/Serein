@@ -411,7 +411,10 @@ def import_originals(store,archive,batch,identifier,start,errors,counts):
         else:
             status,_=archive._insert_event_on_connection(store.conn,event)
             if status=='inserted':existing[key]=event
-        counts[status]+=1
+        if status == "tombstoned":
+            errors.append({"entry": start + offset + 1, "message": "source_tombstoned"})
+        else:
+            counts[status] += 1
 
 
 def advance_import(settings,identifier,*,batch_size=DEFAULT_BATCH_SIZE):

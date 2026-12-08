@@ -9,6 +9,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ...core.source_state import active_raw_table, audit_raw_table, ensure_tombstone_trigger, raw_lifecycle
 from .raw_text import strip_worldbook_context, strip_kelivo_memory_context, strip_rikkahub_time_context
 
 
@@ -164,6 +165,7 @@ class RawEventStore:
             WHERE source_event_id != ''
             """
         )
+        ensure_tombstone_trigger(conn)
         try:
             conn.execute(
                 """
@@ -181,7 +183,7 @@ class RawEventStore:
     def get_event(self, row_id: int) -> dict[str, Any] | None:
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM raw_events WHERE id = ?", (int(row_id),)).fetchone()
+            row = conn.execute(f"SELECT * FROM {active_raw_table(conn)} WHERE id = ?", (int(row_id),)).fetchone()
             return self._row_to_event(row) if row else None
         finally:
             conn.close()
@@ -193,7 +195,7 @@ class RawEventStore:
         conn = self._connect()
         try:
             conn.execute('BEGIN IMMEDIATE')
-            previous = conn.execute('SELECT image_transcription_json FROM raw_events WHERE id=?',
+            previous = conn.execute(f'SELECT image_transcription_json FROM {active_raw_table(conn)} WHERE id=?',
                                     (int(row_id),)).fetchone()
             if previous is None:
                 raise ValueError('Unknown raw event')
@@ -230,6 +232,7 @@ class RawEventStore:
         inserted = 0
         duplicate = 0
         rejected = 0
+        tombstoned = 0
         for raw in list(events or [])[: self.max_ingest_batch]:
             normalized, reason = self._normalize_event(raw, default_source=safe_source, ingested_at=now)
             if reason:
@@ -245,6 +248,8 @@ class RawEventStore:
             status, row_id = self._insert_event(normalized)
             if status == "inserted":
                 inserted += 1
+            elif status == "tombstoned":
+                tombstoned += 1
             else:
                 duplicate += 1
             items.append(
@@ -261,6 +266,7 @@ class RawEventStore:
             "inserted": inserted,
             "duplicate": duplicate,
             "rejected": rejected,
+            **({"tombstoned": tombstoned} if tombstoned else {}),
             "items": items,
         }
 
@@ -359,7 +365,7 @@ class RawEventStore:
         rows = conn.execute(
             f"""
             SELECT e.*
-            FROM raw_events e
+            FROM {active_raw_table(conn)} e
             WHERE e.created_at >= ? AND e.created_at < ? {filters}
             ORDER BY e.created_at DESC, e.id DESC
             """,
@@ -380,6 +386,7 @@ class RawEventStore:
     def _insert_event(self, event: dict[str, Any]) -> tuple[str, int | None]:
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             result = self._insert_event_on_connection(conn, event)
             conn.commit()
             return result
@@ -387,7 +394,9 @@ class RawEventStore:
             conn.close()
 
     def _insert_event_on_connection(self, conn: sqlite3.Connection, event: dict[str, Any]) -> tuple[str, int | None]:
-        """Use the caller's transaction, including its FTS and progress writes."""
+        """Use the caller's write transaction, including its FTS and progress writes."""
+        if raw_lifecycle(conn, event["source"], event["source_event_id"]) == "tombstoned":
+            return "tombstoned", None
         cursor = conn.execute(
             """
             INSERT OR IGNORE INTO raw_events
@@ -555,6 +564,7 @@ class RawEventStore:
             "id": row["id"],
             "source": row["source"],
             "source_event_id": row["source_event_id"],
+            "lifecycle": row["lifecycle"] if "lifecycle" in row.keys() else "active",
             "role": row["role"],
             "text": row["text"],
             "created_at": row["created_at"],
@@ -611,7 +621,7 @@ class RawEventStore:
                 f"""
                 SELECT e.*
                 FROM raw_events_fts f
-                JOIN raw_events e ON e.id = f.rowid
+                JOIN {audit_raw_table(conn)} e ON e.id = f.rowid
                 WHERE raw_events_fts MATCH ? {filters}
                 ORDER BY bm25(raw_events_fts), e.created_at DESC, e.id DESC
                 LIMIT ?
@@ -629,7 +639,7 @@ class RawEventStore:
             return conn.execute(
                 f"""
                 SELECT e.*
-                FROM raw_events e
+                FROM {audit_raw_table(conn)} e
                 WHERE e.text LIKE ? {filters}
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT ?
@@ -645,7 +655,7 @@ class RawEventStore:
             return conn.execute(
                 f"""
                 SELECT e.*
-                FROM raw_events e
+                FROM {audit_raw_table(conn)} e
                 WHERE 1 = 1 {filters}
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT ?

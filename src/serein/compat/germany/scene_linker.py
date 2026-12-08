@@ -10,6 +10,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from ...core.source_state import active_document_clause, is_document_active
 from ..relation_storage import connect_relations
 
 from .self_anchor import is_self_anchor_bucket
@@ -195,7 +196,10 @@ class SceneEdgeStore:
             ).fetchone()
             if table is None:
                 return []
-            where = "" if include_inactive else " WHERE active = 1"
+            clauses = [] if include_inactive else ["active = 1"]
+            clauses.append(active_document_clause(conn, "source_scene_id"))
+            clauses.append(active_document_clause(conn, "target_scene_id"))
+            where = " WHERE " + " AND ".join(clauses)
             rows = conn.execute(
                 "SELECT * FROM scene_edges" + where + " ORDER BY accepted_at DESC, edge_id"
             ).fetchall()
@@ -235,10 +239,16 @@ class SceneEdgeStore:
             ).fetchone()
             if table is None:
                 return {"total": 0, "active": 0, "inactive": 0}
+            active_edge = (
+                active_document_clause(conn, "source_scene_id")
+                + " AND "
+                + active_document_clause(conn, "target_scene_id")
+            )
             rows = conn.execute(
-                """
+                f"""
                 SELECT active, lifecycle_status, COUNT(*) AS count
                   FROM scene_edges
+                 WHERE {active_edge}
                  GROUP BY active, lifecycle_status
                 """
             ).fetchall()
@@ -327,12 +337,17 @@ class SceneEdgeStore:
             return {"status": "not_found", "edge_id": normalized_edge}
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             _ensure_scene_edge_schema(conn)
             row = conn.execute(
                 "SELECT * FROM scene_edges WHERE edge_id = ?",
                 (normalized_edge,),
             ).fetchone()
-            if row is None:
+            if row is None or not (
+                is_document_active(conn, row["source_scene_id"])
+                and is_document_active(conn, row["target_scene_id"])
+            ):
+                conn.rollback()
                 return {"status": "not_found", "edge_id": normalized_edge}
             edge = self._edge_payload(dict(row))
             if normalized_scene not in {edge["source"], edge["target"]}:
@@ -392,12 +407,17 @@ class SceneEdgeStore:
             return {"status": "not_found", "edge_id": normalized}
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             _ensure_scene_edge_schema(conn)
             row = conn.execute(
                 "SELECT * FROM scene_edges WHERE edge_id = ?",
                 (normalized,),
             ).fetchone()
-            if row is None:
+            if row is None or not (
+                is_document_active(conn, row["source_scene_id"])
+                and is_document_active(conn, row["target_scene_id"])
+            ):
+                conn.rollback()
                 return {"status": "not_found", "edge_id": normalized}
             edge = self._edge_payload(dict(row))
             if edge["active"]:
@@ -878,6 +898,22 @@ class SceneEdgeProposalStore:
     def _row(row: sqlite3.Row | None) -> dict | None:
         return dict(row) if row is not None else None
 
+    @staticmethod
+    def _scene_is_active(conn: sqlite3.Connection, scene_id: str) -> bool:
+        normalized = str(scene_id or "").strip()
+        if not normalized or not is_document_active(conn, normalized):
+            return False
+        if conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='documents'"
+        ).fetchone():
+            row = conn.execute(
+                "SELECT kind, lifecycle FROM documents WHERE id=?",
+                (normalized,),
+            ).fetchone()
+            if row is None or row["kind"] != "scene" or row["lifecycle"] != "active":
+                return False
+        return True
+
     def replace_for_anchor(
         self,
         anchor: dict,
@@ -886,7 +922,7 @@ class SceneEdgeProposalStore:
         *,
         model: str,
         linker_version: str = SCENE_LINKER_VERSION,
-    ) -> list[dict]:
+    ) -> list[dict] | dict:
         anchor_id = str(anchor.get("id") or "").strip()
         if not anchor_id:
             raise ValueError("Scene edge proposal requires an anchor Scene id")
@@ -894,213 +930,231 @@ class SceneEdgeProposalStore:
         model_name = str(model or "").strip()
         version = str(linker_version or SCENE_LINKER_VERSION).strip()
         now = _now_utc()
-        conn = self._connect()
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """
-            UPDATE scene_edge_proposals
-               SET status = 'superseded', updated_at = ?
-             WHERE anchor_scene_id = ? AND linker_version = ? AND status = 'pending'
-               AND proposal_origin = 'automatic'
-            """,
-            (now, anchor_id, version),
-        )
-        proposal_ids: list[str] = []
+        required_scene_ids: list[str] = [anchor_id]
         for edge in edges:
             candidate_id = str(edge.get("candidate_scene_id") or "").strip()
             candidate = candidate_map.get(candidate_id)
             if not candidate:
                 continue
-            candidate_hash = _scene_hash(candidate)
             source_scene_id = str(edge.get("source_scene_id") or "").strip()
             target_scene_id = str(edge.get("target_scene_id") or "").strip()
-            relation_type = str(edge.get("relation_type") or "").strip()
-            canonical_edge_id = _scene_edge_id(
-                source_scene_id,
-                target_scene_id,
-                relation_type,
-            )
-            source_hash, target_hash = _scene_edge_snapshot_hashes(
-                source_scene_id,
-                target_scene_id,
-                relation_type,
-                anchor_id,
-                anchor_hash,
-                candidate_hash,
-            )
-            formal_edge = conn.execute(
-                """
-                SELECT source_hash, target_hash
-                  FROM scene_edges
-                 WHERE edge_id = ? AND active = 1
-                """,
-                (canonical_edge_id,),
-            ).fetchone()
-            if formal_edge is not None and (
-                str(formal_edge["source_hash"] or ""),
-                str(formal_edge["target_hash"] or ""),
-            ) == (source_hash, target_hash):
-                conn.execute(
-                    """
-                    UPDATE scene_edge_proposals
-                       SET status = 'superseded', updated_at = ?
-                     WHERE canonical_edge_id = ? AND status = 'pending'
-                    """,
-                    (now, canonical_edge_id),
-                )
-                continue
-
-            confidence = float(edge["confidence"])
-            existing = conn.execute(
-                """
-                SELECT * FROM scene_edge_proposals
-                 WHERE canonical_edge_id = ? AND status = 'pending'
-                 ORDER BY confidence DESC, updated_at DESC
-                 LIMIT 1
-                """,
-                (canonical_edge_id,),
-            ).fetchone()
-            if existing is not None:
-                if str(existing["proposal_origin"] or "automatic") != "automatic":
-                    continue
-                proposal_id = str(existing["proposal_id"])
-                existing_hashes = _scene_edge_snapshot_hashes(
-                    str(existing["source_scene_id"] or ""),
-                    str(existing["target_scene_id"] or ""),
-                    str(existing["relation_type"] or ""),
-                    str(existing["anchor_scene_id"] or ""),
-                    str(existing["anchor_hash"] or ""),
-                    str(existing["candidate_hash"] or ""),
-                )
-                snapshot_is_fresh = existing_hashes == (source_hash, target_hash)
-                if not snapshot_is_fresh or confidence > float(existing["confidence"] or 0.0):
-                    conn.execute(
-                        """
-                        UPDATE scene_edge_proposals
-                           SET anchor_scene_id = ?, candidate_scene_id = ?,
-                               source_scene_id = ?, target_scene_id = ?,
-                               relation_type = ?, directionality = ?,
-                               confidence = ?, reason = ?,
-                               source_evidence = ?, target_evidence = ?,
-                                anchor_hash = ?, candidate_hash = ?,
-                                model = ?, linker_version = ?,
-                                canonical_edge_id = ?,
-                                proposal_origin = 'automatic', created_by = 'scene_linker',
-                                supersedes_edge_id = NULL, updated_at = ?
-                         WHERE proposal_id = ? AND status = 'pending'
-                        """,
-                        (
-                            anchor_id,
-                            candidate_id,
-                            source_scene_id,
-                            target_scene_id,
-                            relation_type,
-                            str(edge["directionality"]),
-                            confidence,
-                            str(edge["reason"]),
-                            str(edge["source_evidence"]),
-                            str(edge["target_evidence"]),
-                            anchor_hash,
-                            candidate_hash,
-                            model_name,
-                            version,
-                            canonical_edge_id,
-                            now,
-                            proposal_id,
-                        ),
-                    )
-                if proposal_id not in proposal_ids:
-                    proposal_ids.append(proposal_id)
-                continue
-
-            identity = json.dumps(
-                {
-                    "anchor": anchor_id,
-                    "candidate": candidate_id,
-                    "source": source_scene_id,
-                    "target": target_scene_id,
-                    "relation": relation_type,
-                    "directionality": edge.get("directionality"),
-                    "anchor_hash": anchor_hash,
-                    "candidate_hash": candidate_hash,
-                    "model": model_name,
-                    "version": version,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            proposal_id = "scene_edge_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
-            if proposal_id not in proposal_ids:
-                proposal_ids.append(proposal_id)
+            required_scene_ids.extend((candidate_id, source_scene_id, target_scene_id))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_scene_edge_schema(conn)
+            if any(not self._scene_is_active(conn, sid) for sid in required_scene_ids):
+                conn.rollback()
+                return {"status": "skipped", "reason": "scene_lifecycle_inactive"}
             conn.execute(
                 """
-                INSERT INTO scene_edge_proposals (
-                    proposal_id, anchor_scene_id, candidate_scene_id,
-                    source_scene_id, target_scene_id, relation_type, directionality,
-                    confidence, reason, source_evidence, target_evidence,
-                    anchor_hash, candidate_hash, model, linker_version,
-                    canonical_edge_id, proposal_origin, created_by,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'automatic', 'scene_linker', 'pending', ?, ?)
-                ON CONFLICT(proposal_id) DO UPDATE SET
-                    anchor_scene_id = excluded.anchor_scene_id,
-                    candidate_scene_id = excluded.candidate_scene_id,
-                    source_scene_id = excluded.source_scene_id,
-                    target_scene_id = excluded.target_scene_id,
-                    relation_type = excluded.relation_type,
-                    directionality = excluded.directionality,
-                    confidence = excluded.confidence,
-                    reason = excluded.reason,
-                    source_evidence = excluded.source_evidence,
-                    target_evidence = excluded.target_evidence,
-                    anchor_hash = excluded.anchor_hash,
-                    candidate_hash = excluded.candidate_hash,
-                    model = excluded.model,
-                    linker_version = excluded.linker_version,
-                    canonical_edge_id = excluded.canonical_edge_id,
-                    proposal_origin = excluded.proposal_origin,
-                    created_by = excluded.created_by,
-                    supersedes_edge_id = NULL,
-                    status = CASE
-                        WHEN scene_edge_proposals.status IN ('accepted', 'rejected')
-                        THEN scene_edge_proposals.status
-                        ELSE 'pending'
-                    END,
-                    updated_at = excluded.updated_at
+                UPDATE scene_edge_proposals
+                   SET status = 'superseded', updated_at = ?
+                 WHERE anchor_scene_id = ? AND linker_version = ? AND status = 'pending'
+                   AND proposal_origin = 'automatic'
                 """,
-                (
-                    proposal_id,
-                    anchor_id,
-                    candidate_id,
+                (now, anchor_id, version),
+            )
+            proposal_ids: list[str] = []
+            for edge in edges:
+                candidate_id = str(edge.get("candidate_scene_id") or "").strip()
+                candidate = candidate_map.get(candidate_id)
+                if not candidate:
+                    continue
+                candidate_hash = _scene_hash(candidate)
+                source_scene_id = str(edge.get("source_scene_id") or "").strip()
+                target_scene_id = str(edge.get("target_scene_id") or "").strip()
+                relation_type = str(edge.get("relation_type") or "").strip()
+                canonical_edge_id = _scene_edge_id(
                     source_scene_id,
                     target_scene_id,
                     relation_type,
-                    edge["directionality"],
-                    confidence,
-                    str(edge["reason"]),
-                    str(edge["source_evidence"]),
-                    str(edge["target_evidence"]),
+                )
+                source_hash, target_hash = _scene_edge_snapshot_hashes(
+                    source_scene_id,
+                    target_scene_id,
+                    relation_type,
+                    anchor_id,
                     anchor_hash,
                     candidate_hash,
-                    model_name,
-                    version,
-                    canonical_edge_id,
-                    now,
-                    now,
-                ),
-            )
-        conn.commit()
-        rows = []
-        for proposal_id in proposal_ids:
-            row = conn.execute(
-                "SELECT * FROM scene_edge_proposals WHERE proposal_id = ?",
-                (proposal_id,),
-            ).fetchone()
-            if row is not None:
-                rows.append(dict(row))
-        conn.close()
-        return rows
+                )
+                formal_edge = conn.execute(
+                    """
+                    SELECT source_hash, target_hash
+                      FROM scene_edges
+                     WHERE edge_id = ? AND active = 1
+                    """,
+                    (canonical_edge_id,),
+                ).fetchone()
+                if formal_edge is not None and (
+                    str(formal_edge["source_hash"] or ""),
+                    str(formal_edge["target_hash"] or ""),
+                ) == (source_hash, target_hash):
+                    conn.execute(
+                        """
+                        UPDATE scene_edge_proposals
+                           SET status = 'superseded', updated_at = ?
+                         WHERE canonical_edge_id = ? AND status = 'pending'
+                        """,
+                        (now, canonical_edge_id),
+                    )
+                    continue
+
+                confidence = float(edge["confidence"])
+                existing = conn.execute(
+                    """
+                    SELECT * FROM scene_edge_proposals
+                     WHERE canonical_edge_id = ? AND status = 'pending'
+                     ORDER BY confidence DESC, updated_at DESC
+                     LIMIT 1
+                    """,
+                    (canonical_edge_id,),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["proposal_origin"] or "automatic") != "automatic":
+                        continue
+                    proposal_id = str(existing["proposal_id"])
+                    existing_hashes = _scene_edge_snapshot_hashes(
+                        str(existing["source_scene_id"] or ""),
+                        str(existing["target_scene_id"] or ""),
+                        str(existing["relation_type"] or ""),
+                        str(existing["anchor_scene_id"] or ""),
+                        str(existing["anchor_hash"] or ""),
+                        str(existing["candidate_hash"] or ""),
+                    )
+                    snapshot_is_fresh = existing_hashes == (source_hash, target_hash)
+                    if not snapshot_is_fresh or confidence > float(existing["confidence"] or 0.0):
+                        conn.execute(
+                            """
+                            UPDATE scene_edge_proposals
+                               SET anchor_scene_id = ?, candidate_scene_id = ?,
+                                   source_scene_id = ?, target_scene_id = ?,
+                                   relation_type = ?, directionality = ?,
+                                   confidence = ?, reason = ?,
+                                   source_evidence = ?, target_evidence = ?,
+                                    anchor_hash = ?, candidate_hash = ?,
+                                    model = ?, linker_version = ?,
+                                    canonical_edge_id = ?,
+                                    proposal_origin = 'automatic', created_by = 'scene_linker',
+                                    supersedes_edge_id = NULL, updated_at = ?
+                             WHERE proposal_id = ? AND status = 'pending'
+                            """,
+                            (
+                                anchor_id,
+                                candidate_id,
+                                source_scene_id,
+                                target_scene_id,
+                                relation_type,
+                                str(edge["directionality"]),
+                                confidence,
+                                str(edge["reason"]),
+                                str(edge["source_evidence"]),
+                                str(edge["target_evidence"]),
+                                anchor_hash,
+                                candidate_hash,
+                                model_name,
+                                version,
+                                canonical_edge_id,
+                                now,
+                                proposal_id,
+                            ),
+                        )
+                    if proposal_id not in proposal_ids:
+                        proposal_ids.append(proposal_id)
+                    continue
+
+                identity = json.dumps(
+                    {
+                        "anchor": anchor_id,
+                        "candidate": candidate_id,
+                        "source": source_scene_id,
+                        "target": target_scene_id,
+                        "relation": relation_type,
+                        "directionality": edge.get("directionality"),
+                        "anchor_hash": anchor_hash,
+                        "candidate_hash": candidate_hash,
+                        "model": model_name,
+                        "version": version,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                proposal_id = "scene_edge_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+                if proposal_id not in proposal_ids:
+                    proposal_ids.append(proposal_id)
+                conn.execute(
+                    """
+                    INSERT INTO scene_edge_proposals (
+                        proposal_id, anchor_scene_id, candidate_scene_id,
+                        source_scene_id, target_scene_id, relation_type, directionality,
+                        confidence, reason, source_evidence, target_evidence,
+                        anchor_hash, candidate_hash, model, linker_version,
+                        canonical_edge_id, proposal_origin, created_by,
+                        status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'automatic', 'scene_linker', 'pending', ?, ?)
+                    ON CONFLICT(proposal_id) DO UPDATE SET
+                        anchor_scene_id = excluded.anchor_scene_id,
+                        candidate_scene_id = excluded.candidate_scene_id,
+                        source_scene_id = excluded.source_scene_id,
+                        target_scene_id = excluded.target_scene_id,
+                        relation_type = excluded.relation_type,
+                        directionality = excluded.directionality,
+                        confidence = excluded.confidence,
+                        reason = excluded.reason,
+                        source_evidence = excluded.source_evidence,
+                        target_evidence = excluded.target_evidence,
+                        anchor_hash = excluded.anchor_hash,
+                        candidate_hash = excluded.candidate_hash,
+                        model = excluded.model,
+                        linker_version = excluded.linker_version,
+                        canonical_edge_id = excluded.canonical_edge_id,
+                        proposal_origin = excluded.proposal_origin,
+                        created_by = excluded.created_by,
+                        supersedes_edge_id = NULL,
+                        status = CASE
+                            WHEN scene_edge_proposals.status IN ('accepted', 'rejected')
+                            THEN scene_edge_proposals.status
+                            ELSE 'pending'
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        proposal_id,
+                        anchor_id,
+                        candidate_id,
+                        source_scene_id,
+                        target_scene_id,
+                        relation_type,
+                        edge["directionality"],
+                        confidence,
+                        str(edge["reason"]),
+                        str(edge["source_evidence"]),
+                        str(edge["target_evidence"]),
+                        anchor_hash,
+                        candidate_hash,
+                        model_name,
+                        version,
+                        canonical_edge_id,
+                        now,
+                        now,
+                    ),
+                )
+            conn.commit()
+            rows = []
+            for proposal_id in proposal_ids:
+                row = conn.execute(
+                    "SELECT * FROM scene_edge_proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if row is not None:
+                    rows.append(dict(row))
+            return rows
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def create_review_proposal(
         self,
@@ -1161,6 +1215,12 @@ class SceneEdgeProposalStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             _ensure_scene_edge_schema(conn)
+            if any(
+                not self._scene_is_active(conn, sid)
+                for sid in (anchor_id, candidate_id, source_scene_id, target_scene_id)
+            ):
+                conn.rollback()
+                return {"status": "stale", "reason": "scene_lifecycle_inactive"}
             formal_edge = conn.execute(
                 "SELECT source_hash, target_hash FROM scene_edges WHERE edge_id = ? AND active = 1",
                 (canonical_edge_id,),
@@ -1353,16 +1413,34 @@ class SceneEdgeProposalStore:
             "normal_relink_required": relink_required > 0 or not affected,
         }
 
+    @staticmethod
+    def _active_proposal_clauses(conn: sqlite3.Connection) -> list[str]:
+        return [
+            active_document_clause(conn, column)
+            for column in ("anchor_scene_id", "candidate_scene_id", "source_scene_id", "target_scene_id")
+        ]
+
+    @staticmethod
+    def _proposal_endpoints_active(conn: sqlite3.Connection, row: sqlite3.Row | dict) -> bool:
+        for column in ("anchor_scene_id", "candidate_scene_id", "source_scene_id", "target_scene_id"):
+            scene_id = str(row[column] or "").strip()
+            if scene_id and not is_document_active(conn, scene_id):
+                return False
+        return True
+
     def get(self, proposal_id: str) -> dict | None:
         normalized = str(proposal_id or "").strip()
         if not normalized:
             return None
         conn = self._connect()
-        row = conn.execute(
-            "SELECT * FROM scene_edge_proposals WHERE proposal_id = ?",
-            (normalized,),
-        ).fetchone()
-        conn.close()
+        try:
+            active_sql = " AND ".join(self._active_proposal_clauses(conn))
+            row = conn.execute(
+                f"SELECT * FROM scene_edge_proposals WHERE proposal_id = ? AND {active_sql}",
+                (normalized,),
+            ).fetchone()
+        finally:
+            conn.close()
         return self._row(row)
 
     def list(
@@ -1373,31 +1451,33 @@ class SceneEdgeProposalStore:
         limit: int = 100,
     ) -> list[dict]:
         conn = self._connect()
-        bounded = max(1, min(int(limit or 100), 1000))
-        normalized_status = str(status or "pending").strip().lower()
-        if normalized_status != "all" and normalized_status not in SCENE_EDGE_PROPOSAL_STATUSES:
+        try:
+            bounded = max(1, min(int(limit or 100), 1000))
+            normalized_status = str(status or "pending").strip().lower()
+            if normalized_status != "all" and normalized_status not in SCENE_EDGE_PROPOSAL_STATUSES:
+                raise ValueError("invalid Scene edge proposal status")
+            clauses = []
+            params: list[Any] = []
+            if normalized_status != "all":
+                clauses.append("status = ?")
+                params.append(normalized_status)
+            normalized_anchor = str(anchor_scene_id or "").strip()
+            if normalized_anchor:
+                clauses.append("anchor_scene_id = ?")
+                params.append(normalized_anchor)
+            clauses.extend(self._active_proposal_clauses(conn))
+            where = " WHERE " + " AND ".join(clauses)
+            params.append(bounded)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM scene_edge_proposals{where}
+                 ORDER BY updated_at DESC, confidence DESC LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
             conn.close()
-            raise ValueError("invalid Scene edge proposal status")
-        clauses = []
-        params: list[Any] = []
-        if normalized_status != "all":
-            clauses.append("status = ?")
-            params.append(normalized_status)
-        normalized_anchor = str(anchor_scene_id or "").strip()
-        if normalized_anchor:
-            clauses.append("anchor_scene_id = ?")
-            params.append(normalized_anchor)
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        params.append(bounded)
-        rows = conn.execute(
-            f"""
-            SELECT * FROM scene_edge_proposals{where}
-             ORDER BY updated_at DESC, confidence DESC LIMIT ?
-            """,
-            params,
-        ).fetchall()
-        conn.close()
-        return [dict(row) for row in rows]
 
     def list_pending(self, *, anchor_scene_id: str = "", limit: int = 100) -> list[dict]:
         return self.list(status="pending", anchor_scene_id=anchor_scene_id, limit=limit)
@@ -1406,8 +1486,9 @@ class SceneEdgeProposalStore:
         """Close every pending card whose endpoint snapshot is no longer current."""
         conn = self._connect()
         try:
+            active_sql = " AND ".join(self._active_proposal_clauses(conn))
             rows = [dict(row) for row in conn.execute(
-                "SELECT * FROM scene_edge_proposals WHERE status = 'pending'"
+                f"SELECT * FROM scene_edge_proposals WHERE status = 'pending' AND {active_sql}"
             ).fetchall()]
         finally:
             conn.close()
@@ -1463,31 +1544,44 @@ class SceneEdgeProposalStore:
         conn = self._connect()
         reviewed_at = now if normalized in {"accepted", "rejected"} else None
         reviewer = str(reviewed_by or "").strip()[:80] if reviewed_at else None
-        if expected:
-            conn.execute(
-                """
-                UPDATE scene_edge_proposals
-                   SET status = ?, updated_at = ?, reviewed_at = ?, reviewed_by = ?
-                 WHERE proposal_id = ? AND status = ?
-                """,
-                (normalized, now, reviewed_at, reviewer, proposal_id, expected),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE scene_edge_proposals
-                   SET status = ?, updated_at = ?, reviewed_at = ?, reviewed_by = ?
-                 WHERE proposal_id = ?
-                """,
-                (normalized, now, reviewed_at, reviewer, proposal_id),
-            )
-        conn.commit()
-        row = conn.execute(
-            "SELECT * FROM scene_edge_proposals WHERE proposal_id = ?",
-            (proposal_id,),
-        ).fetchone()
-        conn.close()
-        return self._row(row)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM scene_edge_proposals WHERE proposal_id = ?",
+                (proposal_id,),
+            ).fetchone()
+            if existing is None or not self._proposal_endpoints_active(conn, existing):
+                conn.rollback()
+                return None
+            if expected:
+                conn.execute(
+                    """
+                    UPDATE scene_edge_proposals
+                       SET status = ?, updated_at = ?, reviewed_at = ?, reviewed_by = ?
+                     WHERE proposal_id = ? AND status = ?
+                    """,
+                    (normalized, now, reviewed_at, reviewer, proposal_id, expected),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE scene_edge_proposals
+                       SET status = ?, updated_at = ?, reviewed_at = ?, reviewed_by = ?
+                     WHERE proposal_id = ?
+                    """,
+                    (normalized, now, reviewed_at, reviewer, proposal_id),
+                )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM scene_edge_proposals WHERE proposal_id = ?",
+                (proposal_id,),
+            ).fetchone()
+            return self._row(row)
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def promote(self, proposal_id: str, *, reviewed_by: str = "") -> dict | None:
         """Atomically accept one proposal and publish it to the Scene-only graph."""
@@ -1501,7 +1595,11 @@ class SceneEdgeProposalStore:
                 "SELECT * FROM scene_edge_proposals WHERE proposal_id = ?",
                 (normalized,),
             ).fetchone()
-            if row is None or str(row["status"] or "") != "pending":
+            if (
+                row is None
+                or str(row["status"] or "") != "pending"
+                or not self._proposal_endpoints_active(conn, row)
+            ):
                 conn.rollback()
                 return None
             proposal = dict(row)
@@ -1640,10 +1738,13 @@ class SceneEdgeProposalStore:
 
     def stats(self) -> dict:
         conn = self._connect()
-        rows = conn.execute(
-            "SELECT status, COUNT(*) AS count FROM scene_edge_proposals GROUP BY status"
-        ).fetchall()
-        conn.close()
+        try:
+            active_sql = " AND ".join(self._active_proposal_clauses(conn))
+            rows = conn.execute(
+                f"SELECT status, COUNT(*) AS count FROM scene_edge_proposals WHERE {active_sql} GROUP BY status"
+            ).fetchall()
+        finally:
+            conn.close()
         counts = {str(row["status"]): int(row["count"]) for row in rows}
         return {
             "total": sum(counts.values()),
@@ -2170,6 +2271,25 @@ class SceneLinker:
                 model=provider["name"],
                 linker_version=self.linker_version,
             )
+            if isinstance(rows, dict):
+                reason = str(rows.get("reason") or "scene_lifecycle_inactive")
+                attempts.append(
+                    {
+                        "model": provider["name"],
+                        "status": "skipped",
+                        "reason": reason,
+                    }
+                )
+                return self._result(
+                    "skipped",
+                    scene_id,
+                    reason=reason,
+                    model=provider["name"],
+                    candidate_count=len(candidates),
+                    proposal_count=0,
+                    proposal_ids=[],
+                    attempts=attempts,
+                )
             attempts.append(
                 {
                     "model": provider["name"],
@@ -2410,11 +2530,22 @@ class SceneLinker:
                     expected_status="pending",
                     reviewed_by=reviewed_by,
                 )
-                if not updated or str(updated.get("status") or "") != "rejected":
+                if not updated:
+                    latest = store.get(normalized_id)
+                    if latest is None:
+                        return {"status": "not_found", "proposal_id": normalized_id}
                     return {
                         "status": "conflict",
                         "error": "proposal is not pending",
-                        "proposal": updated or proposal,
+                        "proposal": latest,
+                        "memory_edges_changed": False,
+                        "scene_edges_changed": False,
+                    }
+                if str(updated.get("status") or "") != "rejected":
+                    return {
+                        "status": "conflict",
+                        "error": "proposal is not pending",
+                        "proposal": updated,
                         "memory_edges_changed": False,
                         "scene_edges_changed": False,
                     }
@@ -2446,10 +2577,13 @@ class SceneLinker:
             _ = edge_store  # legacy call-site compatibility; Scene edges never use JSONL.
             promoted = store.promote(normalized_id, reviewed_by=reviewed_by)
             if not promoted:
+                latest = store.get(normalized_id)
+                if latest is None:
+                    return {"status": "not_found", "proposal_id": normalized_id}
                 return {
                     "status": "conflict",
                     "error": "proposal is not pending",
-                    "proposal": store.get(normalized_id) or proposal,
+                    "proposal": latest,
                     "memory_edges_changed": False,
                     "scene_edges_changed": False,
                 }

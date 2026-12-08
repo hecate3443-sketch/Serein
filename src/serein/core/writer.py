@@ -4,6 +4,7 @@ import json
 from datetime import date, datetime, timezone
 from uuid import uuid4
 
+from .source_state import is_document_active
 from .store import Store, Conflict, digest, encode, now, promoted_scene_id
 
 
@@ -11,8 +12,8 @@ class Writer:
     def __init__(self, database, *, favorite_policy=None, promotion_policy=None, diary_writer=None):
         # Writing tools cannot initialize a typo path or implicitly migrate a DB.
         with Store(database, read_only=True) as existing:
-            if existing.conn.execute("PRAGMA user_version").fetchone()[0] not in (8,9):
-                raise ValueError("Initialize or migrate the runtime database to schema v8 or v9 first")
+            if existing.conn.execute("PRAGMA user_version").fetchone()[0] not in (8, 9, 10):
+                raise ValueError("Initialize or migrate the runtime database to schema v8..v10 first")
         self.store = Store(database)
         self.favorite_policy = favorite_policy
         self.promotion_policy = promotion_policy
@@ -65,6 +66,8 @@ class Writer:
             return result
 
     def _current(self, document_id, revision):
+        if not is_document_active(self.store.conn, document_id):
+            raise Conflict("Inactive objects cannot be modified")
         doc = self.store.read(document_id)
         if doc is None or doc["revision"] != revision:
             raise Conflict("Object is missing or its revision changed")

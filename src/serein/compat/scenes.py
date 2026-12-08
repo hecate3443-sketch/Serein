@@ -6,6 +6,7 @@ from datetime import date as Date
 from uuid import uuid4
 
 from ..core.reader import Reader
+from ..core.source_state import is_document_active
 from ..core.domains import normalize_domain
 from ..core.store import Store, Conflict, digest, encode, now
 from ..core.writer import Writer
@@ -95,7 +96,7 @@ class Scenes:
             # Acquire the write lock before reading the version supplied by UI.
             writer.store.conn.execute('UPDATE documents SET revision=revision WHERE 0')
             doc=writer.store.read(scene_id)
-            if not doc or doc['kind']!='scene' or doc['lifecycle']=='deleted':
+            if not doc or doc['kind']!='scene' or doc['lifecycle']=='deleted' or not is_document_active(writer.store.conn, scene_id):
                 return {'status':'not_found','scene_id':scene_id}
             if doc['updated_at']!=expected_updated_at:
                 return {'status':'conflict','scene_id':scene_id,'updated_at':doc['updated_at']}
@@ -128,7 +129,7 @@ class Scenes:
     def bind(self,scene_id,evidence_refs,bound_by='user'):
         with Writer(self.database) as writer,writer.store.transaction():
             doc=writer.store.read(scene_id)
-            if not doc or doc['kind']!='scene' or doc['lifecycle']!='active':raise ValueError('Scene is not active')
+            if not doc or doc['kind']!='scene' or doc['lifecycle']!='active' or not is_document_active(writer.store.conn, scene_id):raise ValueError('Scene is not active')
             writer.execute('scene_bind:'+uuid4().hex,'evidence',{'document_id':scene_id,'expected_revision':doc['revision'],
                             'bind':sources(evidence_refs),'actor':bound_by})
             map_evidence_ids(writer.store)
@@ -137,7 +138,7 @@ class Scenes:
     def unbind(self,scene_id,evidence_ids,unbound_by='user'):
         with Writer(self.database) as writer,writer.store.transaction():
             doc=writer.store.read(scene_id)
-            if not doc or doc['kind']!='scene':raise ValueError('Scene not found')
+            if not doc or doc['kind']!='scene' or not is_document_active(writer.store.conn, scene_id):raise ValueError('Scene not found')
             bindings=[]
             for key in evidence_ids:
                 row=writer.store.conn.execute('SELECT binding_id FROM scene_evidence_ids WHERE id=?',(key,)).fetchone()
@@ -151,7 +152,10 @@ class Scenes:
         with Reader(self.database) as reader:
             items=[]
             for row in reader.store.conn.execute("SELECT id FROM documents WHERE kind='scene' AND lifecycle='active'"):
-                obj=reader.read(row[0]);doc=obj['document'];meta=doc['metadata']
+                obj = reader.read(row[0])
+                if not obj['readable']:
+                    continue
+                doc=obj['document'];meta=doc['metadata']
                 refs=[r for r in obj['evidence'] if json.loads(r['source_key'])[0]=='assistant_bridge']
                 at=str(meta.get('date') or meta.get('event_date') or meta.get('created') or doc['created_at'])
                 items.append({'id':doc['id'],'title':doc['title'],'layer':'scene','content':doc['body_md'].strip(),'date':at[:10],'created_at':at,

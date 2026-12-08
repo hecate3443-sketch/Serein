@@ -4,6 +4,7 @@ import json
 import re
 from uuid import uuid4
 
+from .core.source_state import generation
 from .core.store import Conflict, Store, now, digest, encode
 
 MAX_CONTEXT_CHARS = 160000
@@ -88,10 +89,13 @@ def retained(services, window_id, messages, context):
     with Store(services._settings.database, read_only=True) as store:
         if not store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='chat_resume_contexts'").fetchone():
             return None
+        source_generation = generation(store.conn)
         rows = store.conn.execute('SELECT * FROM chat_resume_contexts WHERE window_id=? ORDER BY updated_at DESC LIMIT 8', (window_id,)).fetchall()
     best = None
     for row in rows:
         saved = json.loads(row['payload_json'])
+        if saved.get('source_generation', 0) != source_generation:
+            continue
         count = saved['source_count']
         if len(messages) >= count and context._turn_injection_messages_digest(messages[:count]) == saved['source_digest']:
             # Rows are newest-first, so only replace the current choice with a
@@ -129,6 +133,8 @@ def inject_retained(messages, saved, context, marker):
 def remember(services, window_id, saved):
     # This is delivery context, not an authored memory or a processing cursor.
     with Store(services._settings.database) as store, store.transaction(immediate=True):
+        if saved.get('source_generation', 0) != generation(store.conn):
+            return
         store.conn.execute('CREATE TABLE IF NOT EXISTS chat_resume_contexts '
                            '(key TEXT PRIMARY KEY, window_id TEXT NOT NULL, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL)')
         key = digest(encode([window_id, saved['source_digest']]))

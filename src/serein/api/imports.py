@@ -3,8 +3,17 @@ from pydantic import BaseModel, Field
 from typing import Literal
 import json
 from ..imports import stage, list_imports, initialize_imports, release_imported_originals
+from ..core.source_state import active_document_clause, is_document_active
 from ..core.store import Store
 from ..work_tasks import enqueue, read_status, status, pause
+
+
+def _active_tag_job_clause(conn, column='j.document_id'):
+    return (
+        f"{active_document_clause(conn, column)} "
+        f"AND NOT EXISTS (SELECT 1 FROM deletions _del WHERE _del.document_id={column}) "
+        f"AND NOT EXISTS (SELECT 1 FROM documents _doc WHERE _doc.id={column} AND _doc.lifecycle='deleted')"
+    )
 
 
 def routes(settings,auth):
@@ -32,8 +41,11 @@ def routes(settings,auth):
                 entry['summary_choice']=json.loads(choice[0])['choice'] if choice else None
                 entry['event_boundary_active']=store.conn.execute(
                     'SELECT 1 FROM pipeline_import_boundaries WHERE upload_id=? AND released=0',(entry['id'],)).fetchone() is not None
-            tags={row['status']:row['n'] for row in store.conn.execute('SELECT status,COUNT(*) n FROM import_tag_jobs GROUP BY status')}
-            failures=[dict(row) for row in store.conn.execute("SELECT document_id,error FROM import_tag_jobs WHERE status='failed' LIMIT 20")]
+            active_job=_active_tag_job_clause(store.conn,'j.document_id')
+            tags={row['status']:row['n'] for row in store.conn.execute(
+                f'SELECT j.status,COUNT(*) n FROM import_tag_jobs j WHERE {active_job} GROUP BY j.status')}
+            failures=[dict(row) for row in store.conn.execute(
+                f"SELECT j.document_id,j.error FROM import_tag_jobs j WHERE j.status='failed' AND {active_job} ORDER BY j.rowid LIMIT 20")]
         return {'items':entries,'tagging':tags,'tagging_errors':failures}
 
     @router.post('/v1/imports/{identifier}/continue')
@@ -200,9 +212,19 @@ def routes(settings,auth):
         initialize_imports(settings.database)
         limit=(body or {}).get('limit')
         if limit is not None and (type(limit) is not int or not 1<=limit<=10000):raise ValueError('重试数量必须为 1 至 10000')
-        with Store(settings.database) as store:
-            count=store.conn.execute("UPDATE import_tag_jobs SET status='pending' WHERE document_id IN "
-                "(SELECT document_id FROM import_tag_jobs WHERE status='failed' ORDER BY rowid LIMIT ?)",
-                (-1 if limit is None else limit,)).rowcount
+        with Store(settings.database) as store, store.transaction(immediate=True):
+            active_job=_active_tag_job_clause(store.conn,'j.document_id')
+            candidates=[row[0] for row in store.conn.execute(
+                f"SELECT j.document_id FROM import_tag_jobs j WHERE j.status='failed' AND {active_job} "
+                f"ORDER BY j.rowid LIMIT ?",
+                (-1 if limit is None else limit,)).fetchall()]
+            eligible=[doc_id for doc_id in candidates if is_document_active(store.conn, doc_id)]
+            count=0
+            for offset in range(0, len(eligible), 500):
+                batch=eligible[offset:offset+500]
+                placeholders=','.join('?' for _ in batch)
+                count+=store.conn.execute(
+                    f"UPDATE import_tag_jobs SET status='pending' WHERE status='failed' AND document_id IN ({placeholders})",
+                    batch).rowcount
         return {'queued':count}
     return router

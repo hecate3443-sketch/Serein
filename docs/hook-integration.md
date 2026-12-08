@@ -73,3 +73,7 @@ Passage 的原文位置覆盖、Embedding 的字符预算、Reranker 的字符�
 接入自托管 Embedding / Reranker 时，应核对模型的实际 token 上限及服务端截断行为，连同标题、instruction、查询和特殊 token 一起检查真实输入。这里不提供尚未实现的 tokenizer 配置参数。需要按 token 分段并重排原文命中片段的支持仍待补齐，不能用“字符覆盖完整”作为模型输入完整的证明。Hook 输出另受 `max_chars`（每卡正文）和 `max_context_chars`（总上下文）的字符限制；它们也不控制 Embedding / Reranker 的 token 窗口。
 
 Hook 只返回记忆候选和上下文，**不代替聊天网关调用模型，也不会自动归档宿主对话**。想让这些聊天进入原话档案并参与 Event 整理，还需通过[对话导入](file-imports.md)等独立途径提供用户与助手消息；本示例不代替原话接入。仅连接 MCP 也不会自动完成上述流程。
+
+## V4 原话生命周期
+
+V4 原话生命周期接收端独立处理三种动作，默认关闭。Hook 召回会检查当前 canonical 读取状态。真实传播须等待 Phase 4E-C 联合验收。详见 [V4 原话生命周期契约](phase-4e-a-source-lifecycle.md)。

@@ -1,5 +1,6 @@
 """Current, access-checked material cards for the revision inbox."""
 from ..core.reader import Reader
+from ..core.source_state import inactive_document_ids
 from .narratives import RevisionInbox
 
 
@@ -18,7 +19,7 @@ def read_materials(database, proposal_id, *, offset=0, limit=50, kind='', identi
         reader.store.conn.execute('BEGIN')
         proposal = next((item for item in RevisionInbox(reader.store)._load()['items']
                          if item.get('proposal_id') == proposal_id), None)
-        if proposal is None:
+        if proposal is None or not RevisionInbox.proposal_is_active(proposal, inactive_document_ids(reader.store.conn)):
             return {'status':'not_found'}
         refs = references(proposal)
         if identifier:

@@ -14,6 +14,7 @@ from ..compat.germany.fact_events import FactEventSettlementBlockedError
 from ..compat.germany.narrative_http import NarrativeHTTP
 from ..compat.germany.narrative_source_payload import materialize_sources
 from ..compat.germany.narrative_materials import material_ids_from_narrative, normalize_material_ids, render_material_snapshot
+from ..core.source_state import active_document_clause, is_document_active
 from ..core.store import now
 from ..compat.narrative_review import review_revision
 
@@ -26,11 +27,17 @@ class ArcEvents(Events):
     def link_arc_events(self, arc_key, events):
         # NarrativeHTTP validated the bounded receipt list and current Arc CAS.
         # Its caller owns the write lock from validation through projection.
-        entry = next((r for r in self.store.conn.execute("SELECT r.metadata_json FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision WHERE d.kind='narrative'")
+        active_doc = active_document_clause(self.store.conn, 'd.id')
+        entry = next((r for r in self.store.conn.execute(
+            f"SELECT r.metadata_json FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision WHERE d.kind='narrative' AND d.lifecycle!='deleted' AND {active_doc}")
                       if json.loads(r[0]).get('legacy_registry', {}).get('arc_key') == arc_key), None)
-        excluded = set(json.loads(entry[0])['legacy_registry'].get('excluded_event_ids') or []) if entry else set()
+        if entry is None:
+            raise ValueError('Arc is unavailable')
+        excluded = set(json.loads(entry[0])['legacy_registry'].get('excluded_event_ids') or [])
         if any(item['event_id'] in excluded for item in events):
             raise FactEventSettlementBlockedError('Material was explicitly withdrawn from this Arc')
+        if any(not is_document_active(self.store.conn, item['event_id']) for item in events):
+            raise FactEventSettlementBlockedError('Material is unavailable for Arc linking')
         inserted = 0
         for item in events:
             key, fingerprint = item['event_id'], item['fingerprint']
@@ -130,10 +137,21 @@ def routes(settings, auth):
         except (TypeError, AttributeError):
             return JSONResponse({'status': 'invalid', 'message': '选材数据格式无效，请重新找材料。'}, status_code=400)
         with narrative_transaction(settings.database, write=True) as rolls:
-            document = rolls.store.read(key)
-            if document and document['lifecycle'] == 'deleted':
+            conn = rolls.store.conn
+            doc_row = conn.execute('SELECT lifecycle FROM documents WHERE id=?', (key,)).fetchone()
+            deleted_row = conn.execute('SELECT 1 FROM deletions WHERE document_id=?', (key,)).fetchone()
+            if (not is_document_active(conn, key)
+                    or deleted_row is not None
+                    or (doc_row is not None and doc_row['lifecycle'] == 'deleted')):
                 return JSONResponse({'status': 'conflict', 'reason': 'narrative_deleted',
                     'message': '这本叙事卷已经删除，请重新找材料后新建。'}, status_code=409)
+            for kind in ('event', 'scene'):
+                for source_id in ids[f'{kind}_ids']:
+                    source_doc = rolls.store.read(str(source_id))
+                    if (not source_doc or source_doc['kind'] != kind or source_doc['lifecycle'] != 'active'
+                            or not is_document_active(rolls.store.conn, str(source_id))):
+                        return JSONResponse({'status': 'conflict', 'reason': 'source_material_unavailable',
+                            'message': '所选材料已不可用，请重新找材料后新建。'}, status_code=409)
             current = rolls.read(key)
             if current.get('status') == 'ok':
                 same = (current.get('title') == title and current.get('current_status_cue') == '主题：' + theme

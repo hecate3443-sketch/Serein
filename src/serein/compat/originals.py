@@ -4,6 +4,7 @@ import re
 from datetime import date as Date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from ..core.store import Store
+from ..core.source_state import active_raw_table, document_lifecycle, raw_lifecycle, source_identity
 
 
 # Bridge's SQLite timestamps are UTC; other legacy archives use UTC+8.
@@ -101,11 +102,11 @@ class Originals:
             if not store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='raw_events'").fetchone():
                 return {'items':[], 'next_before_id':None, 'limit':limit, 'timezone':'UTC+8'}
             if anchor_id is not None:
-                anchor = store.conn.execute(f'SELECT {TIME} AS time FROM raw_events WHERE id=?', (anchor_id,)).fetchone()
+                anchor = store.conn.execute(f'SELECT {TIME} AS time FROM {active_raw_table(store.conn)} WHERE id=?', (anchor_id,)).fetchone()
                 if anchor is None:
                     raise ValueError('Pagination anchor is missing; restart without before_id')
                 clauses.append(f'({TIME},id) < (?,?)'); params.extend((anchor['time'], anchor_id))
-            rows = store.conn.execute('SELECT * FROM raw_events WHERE '+' AND '.join(clauses)+
+            rows = store.conn.execute(f'SELECT * FROM {active_raw_table(store.conn)} WHERE '+' AND '.join(clauses)+
                 f' ORDER BY {TIME} DESC,id DESC LIMIT ?', (*params,limit+1)).fetchall()
         items = []
         for row in rows[:limit]:
@@ -124,7 +125,8 @@ class Originals:
         bounded(neighbor_before, 'neighbor_before', 0, 3)
         bounded(neighbor_after, 'neighbor_after', 0, 3)
         items={};missing=[];excluded=[];unavailable=[];targets=set()
-        with Store(self.database,read_only=True) as store:
+        with Store(self.database,read_only=True) as store, store.transaction():
+            raw_table = active_raw_table(store.conn)
             has_raw = store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='raw_events'").fetchone()
             for key in dict.fromkeys(str(value) for value in ids):
                 prefix,_,value=key.partition(':')
@@ -132,6 +134,16 @@ class Originals:
                     row=store.conn.execute('SELECT s.* FROM sources s WHERE s.id=? AND EXISTS '
                         '(SELECT 1 FROM evidence_bindings b JOIN documents d ON d.id=b.document_id '
                         "WHERE b.source_id=s.id AND b.active=1 AND d.lifecycle='active')",(value,)).fetchone()
+                    if row and raw_lifecycle(store.conn, *source_identity(
+                            row['source_key'], json.loads(row['metadata_json']))) != 'active':
+                        excluded.append(key)
+                        continue
+                    if row and not any(document_lifecycle(store.conn, owner[0]) == 'active'
+                                       for owner in store.conn.execute(
+                                           "SELECT b.document_id FROM evidence_bindings b JOIN documents d ON d.id=b.document_id "
+                                           "WHERE b.source_id=? AND b.active=1 AND d.lifecycle='active'", (value,))):
+                        excluded.append(key)
+                        continue
                     if row:
                         items[key]={'id':key,'content':row['content'],'metadata':json.loads(row['metadata_json'])}
                         targets.add(key)
@@ -141,7 +153,7 @@ class Originals:
                     row=store.conn.execute('SELECT * FROM raw_events WHERE id=?',(number,)).fetchone() if has_raw else None
                     if row:
                         key='raw:'+str(number)
-                        if not store.conn.execute(f'SELECT 1 FROM raw_events WHERE id=? AND {READABLE}',(number,)).fetchone():
+                        if not store.conn.execute(f'SELECT 1 FROM {raw_table} WHERE id=? AND {READABLE}',(number,)).fetchone():
                             excluded.append(key)
                             continue
                         targets.add(key)
@@ -152,7 +164,7 @@ class Originals:
                             else:
                                 anchor=store.conn.execute(f'SELECT {TIME} FROM raw_events WHERE id=?',(number,)).fetchone()[0]
                                 scope=(row['source'],row['session_id'],row['conversation_id'],anchor,number)
-                                sql=f'SELECT * FROM raw_events WHERE {READABLE} AND source=? AND session_id IS ? AND conversation_id IS ?'
+                                sql=f'SELECT * FROM {raw_table} WHERE {READABLE} AND source=? AND session_id IS ? AND conversation_id IS ?'
                                 earlier=store.conn.execute(sql+f' AND ({TIME},id) < (?,?) ORDER BY {TIME} DESC,id DESC LIMIT ?',(*scope,neighbor_before)).fetchall()
                                 later=store.conn.execute(sql+f' AND ({TIME},id) > (?,?) ORDER BY {TIME},id LIMIT ?',(*scope,neighbor_after)).fetchall()
                                 neighbors=[*reversed(earlier),row,*later]

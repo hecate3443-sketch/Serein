@@ -5,6 +5,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from threading import RLock
 
+from ..core.source_state import active_document_clause, inactive_document_ids, is_document_active
 from ..core.store import Store, digest, encode, now
 from ..core.notebook import resolve_entry
 from ..ingest.legacy_narrative import KINDS, add_material
@@ -63,6 +64,8 @@ class Narratives(NarrativeRollStore):
         return {**self.read(narrative_id), 'status': 'updated'}
 
     def delete(self, narrative_id, expected_revision):
+        if not is_document_active(self.store.conn, narrative_id):
+            return {'status': 'not_found', 'reason': 'narrative_not_found'}
         current = self.store.read(narrative_id)
         if not current or current['kind'] != 'narrative':
             return {'status': 'not_found', 'reason': 'narrative_not_found'}
@@ -86,9 +89,10 @@ class Narratives(NarrativeRollStore):
         return {'status': 'deleted', 'narrative_id': narrative_id}
 
     def _registry(self):
+        active_doc = active_document_clause(self.store.conn, 'id')
         return {'schema_version': 'narrative-roll-registry-v1', 'rolls': [
             self.store.read(row[0])['metadata']['legacy_registry']
-            for row in self.store.conn.execute("SELECT id FROM documents WHERE kind='narrative' AND lifecycle!='deleted'")
+            for row in self.store.conn.execute(f"SELECT id FROM documents WHERE kind='narrative' AND lifecycle!='deleted' AND {active_doc}")
         ]}
 
     def _light(self, item):
@@ -96,7 +100,8 @@ class Narratives(NarrativeRollStore):
 
     def _evidence_range(self, entry):
         # Read dates from the bound records, without loading their bodies or the upload blobs.
-        dates = self.store.conn.execute("""
+        active_doc = active_document_clause(self.store.conn, 'd.id')
+        dates = self.store.conn.execute(f"""
             WITH event_ids(id) AS (
               SELECT value FROM json_each(?)
               UNION SELECT event_id FROM event_arc_links WHERE arc_key=?
@@ -107,14 +112,14 @@ class Narratives(NarrativeRollStore):
                      json_extract(r.metadata_json,'$.local_end_date')
                 FROM event_ids ids JOIN documents d ON d.id=ids.id
                 JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
-               WHERE d.kind='event' AND d.lifecycle='active'
+               WHERE d.kind='event' AND d.lifecycle='active' AND {active_doc}
               UNION ALL
               SELECT COALESCE(NULLIF(json_extract(r.metadata_json,'$.date'),''),
                               NULLIF(json_extract(r.metadata_json,'$.event_date'),''),
                               json_extract(r.metadata_json,'$.created')), NULL
                 FROM json_each(?) ids JOIN documents d ON d.id=ids.value
                 JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
-               WHERE d.kind='scene' AND d.lifecycle='active'
+               WHERE d.kind='scene' AND d.lifecycle='active' AND {active_doc}
               UNION ALL
               SELECT day, NULL FROM diary_entries WHERE visibility='active' AND deleted_at=''
                  AND (unlock_at='' OR julianday(unlock_at)<=julianday('now'))
@@ -214,7 +219,8 @@ class Narratives(NarrativeRollStore):
                 key = int(raw) if kind == 'diary' else str(raw)
                 document = self.store.read(str(key)) if kind != 'diary' else None
                 available = (resolve_entry(self.store, key, kind='diary')['resolution'] == 'active'
-                             if kind == 'diary' else bool(document and document['kind'] == kind and document['lifecycle'] == 'active'))
+                             if kind == 'diary' else bool(document and document['kind'] == kind and document['lifecycle'] == 'active'
+                                                          and is_document_active(self.store.conn, str(key))))
                 if not available or str(key) in excluded or key in existing:
                     continue
                 existing.append(key)
@@ -240,10 +246,29 @@ class RevisionInbox(NarrativeRevisionInbox):
     def __init__(self, store):
         self.store = store
         self._lock = RLock()
+        self._filter_inactive = False
+
+    @staticmethod
+    def proposal_is_active(item, inactive):
+        if not inactive or not isinstance(item, dict):
+            return True
+        for field in ('narrative_id', 'resolved_narrative_id', 'source_id', 'latest_material_id'):
+            value = str(item.get(field) or '').strip()
+            if value and value in inactive:
+                return False
+        for field in ('source_event_ids', 'source_scene_ids'):
+            if any(str(value) in inactive for value in item.get(field) or []):
+                return False
+        return True
 
     def list(self, **kwargs):
         """Keep program-generated Arc hints visible, including older cue matches."""
-        return super().list(exclude_proposal_kind='new_roll_candidate', **kwargs)
+        previous = self._filter_inactive
+        self._filter_inactive = True
+        try:
+            return super().list(exclude_proposal_kind='new_roll_candidate', **kwargs)
+        finally:
+            self._filter_inactive = previous
 
     def retire_model_candidates(self):
         raw = self._load()
@@ -272,7 +297,8 @@ class RevisionInbox(NarrativeRevisionInbox):
             refs = [(kind, str(key)) for kind in ('event', 'scene') for key in candidate.get(f'source_{kind}_ids') or []]
             if all((kind, key) not in bound and (kind != 'event' or not self.store.promoted_scene(key))
                    and (doc := self.store.read(key)) and
-                   doc['kind'] == kind and doc['lifecycle'] == 'active' for kind, key in refs):
+                   doc['kind'] == kind and doc['lifecycle'] == 'active'
+                   and is_document_active(self.store.conn, key) for kind, key in refs):
                 valid.append(candidate)
         return super().consider_new_roll_candidates(valid, model=model)
 
@@ -290,8 +316,12 @@ class RevisionInbox(NarrativeRevisionInbox):
     def _load(self):
         rows = self.store.conn.execute('SELECT metadata_json FROM narrative_proposals ORDER BY rowid')
         state = self.store.conn.execute("SELECT value_json FROM background_state WHERE name='narrative_inbox'").fetchone()
+        items = [json.loads(row[0]) for row in rows]
+        if self._filter_inactive:
+            inactive = inactive_document_ids(self.store.conn)
+            items = [item for item in items if self.proposal_is_active(item, inactive)]
         return {**(json.loads(state[0]) if state else {}),
-                'schema_version': 'narrative-revision-inbox-v1', 'items': [json.loads(row[0]) for row in rows]}
+                'schema_version': 'narrative-revision-inbox-v1', 'items': items}
 
     def _save(self, raw):
         # Review/scout operations run inside the same database transaction as a

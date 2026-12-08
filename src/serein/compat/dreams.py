@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from datetime import datetime, timezone
 
+from ..core.source_state import active_document_clause, is_document_active
 from ..core.store import Store, digest, encode, now
 from .background import germany_config
 from .germany.dream_engine import DreamEngine, DreamRecord
@@ -54,13 +55,15 @@ class Dreams(DreamEngine):
 
     def list_records(self):
         with Store(self.database, read_only=True) as store:
+            active_work = active_document_clause(store.conn, 'id')
             return [self.record(row) for row in store.conn.execute(
-                "SELECT * FROM historical_works WHERE kind='dream' AND id NOT IN (SELECT document_id FROM deletions) ORDER BY id")]
+                f"SELECT * FROM historical_works WHERE kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work} ORDER BY id")]
 
     def _read_events(self):
         with Store(self.database, read_only=True) as store:
+            active_work = active_document_clause(store.conn, 'work_id')
             return [json.loads(row[0]) for row in store.conn.execute(
-                'SELECT metadata_json FROM historical_work_events ORDER BY origin,line_number')]
+                f'SELECT metadata_json FROM historical_work_events WHERE {active_work} ORDER BY origin,line_number')]
 
     @staticmethod
     def save_record(store, metadata, body):
@@ -72,7 +75,19 @@ class Dreams(DreamEngine):
         return DreamRecord(metadata, body, Path(key))
 
     def _write_record(self, metadata, body):
-        with Store(self.database) as store, store.transaction():
+        from ..core.notebook import resolve_entry
+        with Store(self.database) as store, store.transaction(immediate=True):
+            source_ids = [str(sid).strip() for sid in (metadata.get('source_bucket_ids') or []) if str(sid or '').strip()]
+            for sid in source_ids:
+                if sid.startswith('diary:'):
+                    if resolve_entry(store, sid.removeprefix('diary:'), kind='diary')['resolution'] != 'active':
+                        return None
+                    continue
+                if not is_document_active(store.conn, sid):
+                    return None
+                row = store.conn.execute("SELECT lifecycle FROM documents WHERE id=?", (sid,)).fetchone()
+                if row is None or row['lifecycle'] != 'active':
+                    return None
             return self.save_record(store, metadata, body)
 
     @staticmethod
@@ -95,7 +110,8 @@ class Dreams(DreamEngine):
     def claim_surface(self, record, retain, embedding_engine=None):
         with Store(self.database) as store:
             store.conn.execute('BEGIN IMMEDIATE')
-            row=store.conn.execute("SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions)",(record.dream_id,)).fetchone()
+            active_work = active_document_clause(store.conn, 'id')
+            row=store.conn.execute(f"SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work}",(record.dream_id,)).fetchone()
             if row is None:
                 return {'status':'skipped','reason':'record_missing'}
             current=self.record(row)

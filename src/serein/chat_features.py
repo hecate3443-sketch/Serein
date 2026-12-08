@@ -7,6 +7,7 @@ from uuid import uuid4
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from .deployment import read_settings, task_model, feature_enabled
+from .core.source_state import active_document_clause
 from .core.store import Store, encode
 from .chat_context import ClientContext
 
@@ -53,7 +54,8 @@ def morning_dream(database, state, at=None):
         saved = store.conn.execute("SELECT value_json FROM background_state WHERE name='dream_morning_day'").fetchone()
         if saved and json.loads(saved[0]) == day:
             return '', {}
-        rows = store.conn.execute("SELECT * FROM historical_works WHERE kind='dream' AND id NOT IN (SELECT document_id FROM deletions)").fetchall()
+        active_work = active_document_clause(store.conn, 'id')
+        rows = store.conn.execute(f"SELECT * FROM historical_works WHERE kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work}").fetchall()
     candidates = []
     for row in rows:
         meta = json.loads(row['metadata_json'])
@@ -113,14 +115,16 @@ def delivered(database, window_id, receipt):
                 from .compat.dreams import Dreams
                 from .core.store import now
                 key = receipt.get('dream_id')
-                row = store.conn.execute("SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions)", (key,)).fetchone() if key else None
+                active_work = active_document_clause(store.conn, 'id')
+                row = store.conn.execute(f"SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work}", (key,)).fetchone() if key else None
                 if row:
                     meta = json.loads(row['metadata_json'])
                     if not meta.get('surfaced'):
                         meta.update(surfaced=True, surfaced_at=now())
                         Dreams.save_record(store, meta, row['body_md'])
                         Dreams.log_event(store,'surfaced',{'dream_id':key,'generated_at':meta.get('generated_at'),'surfaced_at':meta['surfaced_at'],'reason':'morning'})
-                store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json', ('dream_morning_day',encode(day)))
+                if not key or row:
+                    store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json', ('dream_morning_day',encode(day)))
         row=store.conn.execute('SELECT value_json FROM background_state WHERE name=?',('anti_retreat:'+window_id,)).fetchone()
         if row:
             saved=json.loads(row[0]);pending=saved.get('pending',{})

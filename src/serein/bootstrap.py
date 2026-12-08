@@ -22,7 +22,7 @@ def prepare_sqlite_temp(database: Path):
 
 
 def initialize(settings):
-    from .core.store import Store
+    from .core.store import SCHEMA_VERSION, Store
     from .compat.events import Events
     from .compat.diaries import Diaries
     from .compat.scenes import initialize_scene_ids
@@ -39,4 +39,4 @@ def initialize(settings):
     if settings.index and not settings.index.exists():
         settings.index.parent.mkdir(parents=True, exist_ok=True)
         build_index(settings.database, settings.index)
-    return {'status':'initialized','database':str(settings.database),'schema':9}
+    return {'status':'initialized','database':str(settings.database),'schema':SCHEMA_VERSION}

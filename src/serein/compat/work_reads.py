@@ -1,6 +1,7 @@
 """Read retained shadows and dreams by newest-first positions, without IDs."""
 import json
 
+from ..core.source_state import active_document_clause
 from ..core.store import Store
 from .window_shadows import continuity_shadow
 
@@ -29,9 +30,10 @@ def read_works(database, kind, index=1):
     parts = []
     with Store(database, read_only=True) as store:
         store.conn.execute('BEGIN')
+        active_work = active_document_clause(store.conn, 'id')
         for position in selected:
             row = store.conn.execute("SELECT * FROM historical_works WHERE kind=? "
-                "AND id NOT IN (SELECT document_id FROM deletions) "
+                f"AND id NOT IN (SELECT document_id FROM deletions) AND {active_work} "
                 "ORDER BY COALESCE(julianday(json_extract(metadata_json,?)),0) DESC,id DESC LIMIT 1 OFFSET ?",
                 (kind, '$.'+field, position-1)).fetchone()
             lines = [f'{label} · 倒数第 {position} 篇', f'index: {position}']

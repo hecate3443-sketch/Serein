@@ -6,6 +6,7 @@ import json
 from contextlib import ExitStack
 import time
 
+from ..core.source_state import active_document_clause, is_document_active
 from ..core.store import Store, encode, now
 from ..file_lock import exclusive_lock
 from .background import SceneReader, DreamMaterialReader, EmbeddingCandidates, germany_config
@@ -23,12 +24,14 @@ def scene_job_lock(settings):
 
 def scene_job_failures(settings):
     with Store(settings.database, read_only=True) as store:
-        rows = store.conn.execute("""
+        active_doc = active_document_clause(store.conn, 'd.id')
+        rows = store.conn.execute(f"""
             SELECT s.value_json, r.title FROM background_state s
             JOIN documents d ON s.name='scene-job:' || d.id
             JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
             WHERE json_extract(s.value_json,'$.status') IN ('failed','interrupted')
               AND d.lifecycle='active'
+              AND {active_doc}
               AND EXISTS (SELECT 1 FROM scene_jobs j WHERE j.scene_id=d.id)
             ORDER BY s.name LIMIT 100
         """).fetchall()
@@ -43,7 +46,7 @@ def retry_scene_job(settings, scene_id, attempt_id):
         if saved.get('status') not in ('failed','interrupted') or saved.get('attempt_id') != attempt_id:
             return {'status': 'conflict', 'error': '这条任务已变化，请刷新后再试。'}
         doc = store.read(scene_id)
-        if doc is None or doc['lifecycle'] != 'active':
+        if doc is None or doc['lifecycle'] != 'active' or not is_document_active(store.conn, scene_id):
             return {'status': 'conflict', 'error': 'Scene 已归档或删除。'}
         if not store.conn.execute('SELECT 1 FROM scene_jobs WHERE scene_id=?', (scene_id,)).fetchone():
             return {'status': 'conflict', 'error': '这条任务已处理。'}
@@ -63,9 +66,11 @@ async def _update_scene_jobs(settings, linker):
     from uuid import uuid4
     from ..work_tasks import failure_reason
     with Store(settings.database, read_only=True) as store:
-        rows = store.conn.execute("""
+        active_doc = active_document_clause(store.conn, 'j.scene_id')
+        rows = store.conn.execute(f"""
             SELECT j.scene_id, MAX(j.sequence) sequence FROM scene_jobs j
             LEFT JOIN background_state s ON s.name='scene-job:' || j.scene_id
+            WHERE {active_doc}
             GROUP BY j.scene_id
             HAVING MAX(j.sequence)>COALESCE(json_extract(s.value_json,'$.through_sequence'),0)
             ORDER BY MIN(j.sequence) LIMIT 100
@@ -80,13 +85,19 @@ async def _update_scene_jobs(settings, linker):
                  'status': 'interrupted', 'updated_at': now(), 'attempts': [],
                  'error': '请求尚未完成，或服务在处理中中断；不会自动重复请求。'}
         def save_state():
-            with Store(settings.database) as store:
+            with Store(settings.database) as store, store.transaction(immediate=True):
+                if not is_document_active(store.conn, key):
+                    return False
                 store.conn.execute('INSERT INTO background_state VALUES (?,?) ON CONFLICT(name) DO UPDATE SET value_json=excluded.value_json',
                                    ('scene-job:'+key, encode(state)))
-        save_state()
+                return True
+        if not save_state():
+            continue
         result = {}
         try:
             with Store(settings.database, read_only=True) as store:
+                if not is_document_active(store.conn, key):
+                    continue
                 doc = store.read(key)
             if doc is None or doc['lifecycle'] != 'active':
                 linker.deactivate_scene_edges(key, reason='scene_inactive',
@@ -95,6 +106,16 @@ async def _update_scene_jobs(settings, linker):
                 result = await linker.handle_scene_content_changed(key, scenes)
                 if result.get('normal_relink_required') and linker.enabled and linker.auto_enabled:
                     result = await linker.link_scene(key, scenes, EmbeddingCandidates(settings))
+                    if result.get('status') == 'skipped' and result.get('reason') == 'scene_lifecycle_inactive':
+                        with Store(settings.database) as store, store.transaction(immediate=True):
+                            if not is_document_active(store.conn, key):
+                                continue
+                            store.conn.execute('DELETE FROM scene_jobs WHERE scene_id=? AND sequence<=?', (key, sequence))
+                            state.update(status='skipped', reason='candidate_lifecycle_inactive', error='',
+                                         attempts=result.get('attempts', []), updated_at=now())
+                            store.conn.execute('UPDATE background_state SET value_json=? WHERE name=?',
+                                               (encode(state), 'scene-job:'+key))
+                        continue
                     if result.get('status') in ('failed', 'unavailable'):
                         attempts = result.get('attempts', [])
                         labels = {'invalid_json_contract': '模型返回格式不符合要求（JSON / edges）',
@@ -111,17 +132,21 @@ async def _update_scene_jobs(settings, linker):
                             for a in attempts for r in a.get('rejections', [])))
                         state.update(status='failed', attempts=attempts,
                                      error='；'.join(reasons) or '关联处理未成功')
-                        save_state();failed += 1
-                        logger.warning('Scene relation paused: %s: %s', key, state['error'])
+                        if save_state():
+                            failed += 1
+                            logger.warning('Scene relation paused: %s: %s', key, state['error'])
                         continue
             with Store(settings.database) as store, store.transaction(immediate=True):
+                if not is_document_active(store.conn, key):
+                    continue
                 store.conn.execute('DELETE FROM scene_jobs WHERE scene_id=? AND sequence<=?', (key, sequence))
                 state.update(status='completed', error='', attempts=result.get('attempts', []))
                 store.conn.execute('UPDATE background_state SET value_json=? WHERE name=?', (encode(state), 'scene-job:'+key))
         except Exception as exc:
             state.update(status='failed', error=failure_reason(exc))
-            save_state();failed += 1
-            logger.exception('Scene relation paused; no automatic retry: %s', key)
+            if save_state():
+                failed += 1
+                logger.exception('Scene relation paused; no automatic retry: %s', key)
     return {'status': 'updated' if rows else 'current', 'failed': failed}
 
 

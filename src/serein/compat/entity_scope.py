@@ -25,6 +25,8 @@ def update_scope(settings):
         owners=[]
         for row in reader.store.conn.execute("SELECT id,kind FROM documents WHERE kind IN ('scene','event') AND lifecycle='active'"):
             obj=reader.read(row['id'],with_evidence=True)
+            if not obj['readable']:
+                continue
             owners.append({'owner_kind':row['kind'],'owner_id':row['id'],'source_refs':[
                 {**ref['metadata'],'content':ref['content']} for ref in obj['evidence']]})
         profiles=Narratives(reader.store).recall_scope_profiles()

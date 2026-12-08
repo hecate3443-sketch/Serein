@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 
+from ..core.source_state import inactive_document_ids, is_document_active
 from ..core.store import now
 from .narratives import RevisionInbox
 
@@ -10,7 +11,7 @@ def review_revision(rolls, proposal_id, *, action, draft_delta='', note=''):
     inbox = RevisionInbox(rolls.store)
     raw = inbox._load()
     item = next((p for p in raw['items'] if p['proposal_id'] == proposal_id), None)
-    if item is None:
+    if item is None or not RevisionInbox.proposal_is_active(item, inactive_document_ids(rolls.store.conn)):
         return {'status': 'not_found', 'proposal_id': proposal_id}
     if action in ('save_line', 'write'):
         return save_candidate_line(rolls, inbox, raw, item, action)
@@ -82,7 +83,7 @@ def save_candidate_line(rolls, inbox, raw, item, action):
     for kind, ids in sources.items():
         for key in ids:
             source = rolls.store.read(key)
-            if not source or source['kind'] != kind or source['lifecycle'] != 'active':
+            if not source or source['kind'] != kind or source['lifecycle'] != 'active' or not is_document_active(rolls.store.conn, key):
                 return {'status': 'conflict', 'reason': 'candidate_material_unavailable', 'source_id': key}
             date = str(source['metadata'].get('local_date') or source['metadata'].get('date') or '')[:10]
             if date:

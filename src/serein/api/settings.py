@@ -355,12 +355,15 @@ def _link_candidates(conn, kind, query='', date_filter='', offset=0, limit=30, i
     conn.create_function('link_candidate_rank', 3, rank, deterministic=True)
     conn.create_function('link_candidate_unlocked', 1, unlocked, deterministic=True)
     if kind in {'event', 'scene'}:
-        source = """SELECT d.id,r.title,r.body_md,
+        from ..core.source_state import active_document_clause
+        active_doc = active_document_clause(conn, 'd.id')
+        source = f"""SELECT d.id,r.title,r.body_md,
             COALESCE(NULLIF(json_extract(r.metadata_json,'$.date'),''),
                      NULLIF(json_extract(r.metadata_json,'$.local_date'),''),d.created_at) AS date
             FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision
             WHERE d.kind=? AND d.lifecycle='active'
-              AND NOT EXISTS (SELECT 1 FROM deletions WHERE document_id=d.id)"""
+              AND NOT EXISTS (SELECT 1 FROM deletions WHERE document_id=d.id)
+              AND {active_doc}"""
         args = [kind]
     elif kind in {'diary', 'darkroom'}:
         # Match notebook.resolve_entry's visibility/clock boundary before returning
@@ -434,8 +437,10 @@ def routes(settings, auth):
         if date:clauses.append(date_sql+'=?');args.append(date)
         if ids is not None:
             clauses.append('d.id IN ('+','.join('?' for _ in ids)+')');args.extend(ids)
-        base=' FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision WHERE '+' AND '.join(clauses)
+        from ..core.source_state import active_document_clause
         with Store(settings.database,read_only=True) as store:
+            clauses.append(active_document_clause(store.conn, 'd.id'))
+            base=' FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision WHERE '+' AND '.join(clauses)
             total=store.conn.execute('SELECT COUNT(*)'+base,args).fetchone()[0]
             rows=store.conn.execute('SELECT d.id,d.kind,r.title,r.body_md,'+date_sql+' AS date'+base+' ORDER BY d.created_at DESC,d.id DESC LIMIT ? OFFSET ?',[*args,limit,offset]).fetchall()
         return {'items':[dict(row) for row in rows],'total':total,'has_more':offset+len(rows)<total}

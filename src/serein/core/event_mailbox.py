@@ -7,6 +7,7 @@ inside Writer's receipt transaction; a failed promotion leaves the queue intact.
 """
 import json
 import base64
+from .source_state import active_document_clause, is_document_active
 from .store import Store, Conflict, encode, now, promoted_scene_id
 
 SCOPE = 'event_mailbox'
@@ -17,6 +18,8 @@ def row_for(store, event_id):
 
 
 def item_for(store, event_id, *, detail=False):
+    if not is_document_active(store.conn, event_id):
+        raise ValueError('Event not found')
     event=store.read(event_id)
     if not event or event['kind']!='event':raise ValueError('Event not found')
     row=row_for(store,event_id)
@@ -51,6 +54,8 @@ def save_row(store,event_id,value,revision):
 
 
 def current(store,request,*,active=True):
+    if not is_document_active(store.conn, request['event_id']):
+        raise Conflict('Inactive Event cannot be modified in the mailbox')
     event=store.read(request['event_id'])
     if not event or event['kind']!='event':raise ValueError('Event not found')
     if type(request.get('expected_revision')) is not int or event['revision']!=request['expected_revision']:
@@ -95,6 +100,8 @@ def mutate(store,request,action):
 
 
 def check_promotion(store,request):
+    if not is_document_active(store.conn, request['event_id']):
+        raise Conflict('Inactive Event cannot be promoted')
     if store.read(promoted_scene_id(request['event_id'])):
         raise Conflict('This Event already has a promoted Scene; edit that Scene instead')
     row=row_for(store,request['event_id'])
@@ -123,7 +130,8 @@ class EventMailbox:
         if type(limit) is not int or not 1<=limit<=100 or type(offset) is not int or offset<0:raise ValueError('Invalid pagination')
         with Store(self.database,read_only=True) as store:
             store.conn.create_function('promoted_scene_id',1,promoted_scene_id)
-            where="d.kind='event' AND (p.key IS NOT NULL OR (d.lifecycle='active' AND NOT EXISTS (SELECT 1 FROM documents s WHERE s.id=promoted_scene_id(d.id))))";params=[SCOPE]
+            active_event = active_document_clause(store.conn, 'd.id')
+            where=f"d.kind='event' AND {active_event} AND (p.key IS NOT NULL OR (d.lifecycle='active' AND NOT EXISTS (SELECT 1 FROM documents s WHERE s.id=promoted_scene_id(d.id))))";params=[SCOPE]
             join=' FROM documents d LEFT JOIN personal_records p ON p.document_id=d.id AND p.scope=? WHERE '
             counts={row['status']:row['count'] for row in store.conn.execute("SELECT COALESCE(json_extract(p.payload_json,'$.status'),'pending') AS status,count(*) AS count"+join+where+" GROUP BY status",params)}
             counts={key:counts.get(key,0) for key in ('pending','approved','completed','removed')}

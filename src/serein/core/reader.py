@@ -6,6 +6,7 @@ import re
 
 from .notebook import read_entry, resolve_entry
 from .store import Store
+from .source_state import document_lifecycle
 
 
 KINDS = {"scene", "event", "narrative", "diary", "darkroom", "upload", "shadow", "dream"}
@@ -51,6 +52,9 @@ class Reader:
 
     def read(self, identifier, *, kind=None, revision=None, with_evidence=True, include_blob=False, at=None):
         kind, target = self._identity(identifier, kind)
+        lifecycle = document_lifecycle(self.store.conn, target)
+        if lifecycle != "active":
+            return self._result(kind, target, "deleted" if lifecycle == "tombstoned" else "source_" + lifecycle)
         if kind in {"shadow", "dream"}:
             if self.store.conn.execute("SELECT 1 FROM deletions WHERE document_id=?", (target,)).fetchone():
                 return self._result(kind, target, "deleted")

@@ -19,7 +19,7 @@ def next_ordinal(scope, cards):
 def assert_before(store, cards, before_id, *, routed_ids=()):
     """Only accepted turns in this batch can precede the frame by ID alone."""
     from . import pipeline as p
-    current=store.conn.execute('SELECT source,session_id,created_at FROM raw_events WHERE id=?',(before_id,)).fetchone()
+    current=store.conn.execute('SELECT source,session_id,created_at FROM lifecycle_active_raw_events WHERE id=?',(before_id,)).fetchone()
     if current is None:raise p.RoutingRecoveryError('Pre-routing source anchor is missing')
     reference=datetime.fromisoformat(current['created_at'])
     for card in cards:
@@ -27,7 +27,7 @@ def assert_before(store, cards, before_id, *, routed_ids=()):
         if not isinstance(anchors,list) or not anchors:
             raise p.RoutingRecoveryError('Pre-routing Track has no proved source anchors: '+card['track_id'])
         for key in anchors:
-            row=store.conn.execute('SELECT source,session_id,created_at FROM raw_events WHERE id=?',(key,)).fetchone() if type(key) is int else None
+            row=store.conn.execute('SELECT source,session_id,created_at FROM lifecycle_active_raw_events WHERE id=?',(key,)).fetchone() if type(key) is int else None
             if (row is None or key>=before_id or
                     (datetime.fromisoformat(row['created_at'])>reference and
                      (key not in routed_ids or row[:2]!=current[:2]))):
@@ -42,7 +42,7 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
     """
     if type(lookback_days) is not int or not 1<=lookback_days<=365:
         raise ValueError('Track lookback must be an integer between 1 and 365 days')
-    current=store.conn.execute('SELECT created_at,metadata_json FROM raw_events WHERE id=? AND source=?',
+    current=store.conn.execute('SELECT created_at,metadata_json FROM lifecycle_active_raw_events WHERE id=? AND source=?',
                                (before_id,source)).fetchone()
     if current is None:raise ValueError('Track routing anchor is missing')
     reference=datetime.fromisoformat(current['created_at'].replace('Z','+00:00'))
@@ -55,7 +55,7 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
     from .pipeline_recovery import history_reset_cutoff
     cutoff=history_reset_cutoff(store,scope,before_id)
     anchors={}
-    rows=store.conn.execute('SELECT r.*,p.route_json FROM pipeline_routes p JOIN raw_events r ON r.id=p.raw_id '
+    rows=store.conn.execute('SELECT r.*,p.route_json FROM pipeline_routes p JOIN lifecycle_active_raw_events r ON r.id=p.raw_id '
         'WHERE r.source=? AND r.id<? AND julianday(r.created_at)>=julianday(?) '
         'AND julianday(r.created_at)<=julianday(?) ORDER BY r.id DESC',
         (source,before_id,lower.isoformat(),reference.isoformat()))

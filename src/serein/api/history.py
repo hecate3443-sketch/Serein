@@ -3,6 +3,7 @@
 import json
 
 from fastapi import APIRouter, HTTPException, Query
+from ..core.source_state import active_document_clause
 from ..core.store import Store
 
 
@@ -17,7 +18,9 @@ def routes(settings, auth):
         from ..compat.window_shadows import continuity_shadow
         with Store(settings.database,read_only=True) as store, store.transaction():
             windows=[]
-            rows=store.conn.execute("SELECT * FROM historical_works WHERE kind='shadow' AND id NOT IN (SELECT document_id FROM deletions) "
+            active_work = active_document_clause(store.conn, 'id')
+            active_scene = active_document_clause(store.conn, 'd.id')
+            rows=store.conn.execute(f"SELECT * FROM historical_works WHERE kind='shadow' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work} "
                 "ORDER BY COALESCE(julianday(json_extract(metadata_json,'$.created_at')),0) DESC,id DESC").fetchall()
             portrait_views={}
             display_content=''
@@ -31,7 +34,7 @@ def routes(settings, auth):
                             scene_bucket_ids=list(item['moment_bucket_ids']))
                 item['scenes'] = []
                 for scene_id in item['scene_bucket_ids']:
-                    scene = store.conn.execute("SELECT d.id,r.title FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision WHERE d.id=? AND d.kind='scene' AND d.lifecycle='active'", (scene_id,)).fetchone()
+                    scene = store.conn.execute(f"SELECT d.id,r.title FROM documents d JOIN revisions r ON r.document_id=d.id AND r.number=d.revision WHERE d.id=? AND d.kind='scene' AND d.lifecycle='active' AND {active_scene}", (scene_id,)).fetchone()
                     if scene:
                         item['scenes'].append(dict(scene))
                 windows.append(item)
@@ -52,7 +55,8 @@ def routes(settings, auth):
     def dreams(limit: int=Query(30,ge=1,le=100)):
         with Store(settings.database,read_only=True) as store:
             records={}
-            for row in store.conn.execute('SELECT * FROM historical_work_events ORDER BY origin,line_number'):
+            active_event_work = active_document_clause(store.conn, 'work_id')
+            for row in store.conn.execute(f'SELECT * FROM historical_work_events WHERE {active_event_work} ORDER BY origin,line_number'):
                 meta=json.loads(row['metadata_json']);key=row['work_id']
                 if not key:continue
                 record=records.setdefault(key,{'dream_id':key,'generated_at':meta.get('generated_at',''),
@@ -60,7 +64,8 @@ def routes(settings, auth):
                     'status':'latent','has_body':False})
                 if row['event']=='surfaced':record['status']='surfaced'
                 elif row['event']=='deleted' and record['status']!='surfaced':record['status']='forgotten'
-            for row in store.conn.execute("SELECT * FROM historical_works WHERE kind='dream' AND id NOT IN (SELECT document_id FROM deletions)"):
+            active_work = active_document_clause(store.conn, 'id')
+            for row in store.conn.execute(f"SELECT * FROM historical_works WHERE kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work}"):
                 meta=json.loads(row['metadata_json'])
                 records[row['id']]={key:meta.get(key,'') for key in ('dream_id','generated_at','local_date','ai_name')}
                 records[row['id']].update(status='surfaced' if meta.get('surfaced') else 'latent',has_body=True)
@@ -69,7 +74,8 @@ def routes(settings, auth):
     @router.get('/api/dreams/{dream_id}')
     def dream(dream_id: str):
         with Store(settings.database,read_only=True) as store:
-            row=store.conn.execute("SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions)",(dream_id,)).fetchone()
+            active_work = active_document_clause(store.conn, 'id')
+            row=store.conn.execute(f"SELECT * FROM historical_works WHERE id=? AND kind='dream' AND id NOT IN (SELECT document_id FROM deletions) AND {active_work}",(dream_id,)).fetchone()
             if row is None:raise HTTPException(404,'Dream body unavailable')
             meta=json.loads(row['metadata_json'])
             return {**{key:meta.get(key,'') for key in ('dream_id','generated_at','local_date','ai_name')},

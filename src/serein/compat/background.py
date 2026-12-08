@@ -42,7 +42,9 @@ class SceneReader:
         with Reader(self.database) as reader:
             items=[]
             for row in reader.store.conn.execute("SELECT id FROM documents WHERE kind='scene' AND lifecycle!='deleted'"):
-                doc=reader.read(row[0],kind='scene',with_evidence=False)['document']
+                obj=reader.read(row[0],kind='scene',with_evidence=False)
+                if not obj['readable'] or not obj.get('document'):continue
+                doc=obj['document']
                 if include_archive or doc['lifecycle']=='active':items.append(scene_payload(doc))
             return items
 

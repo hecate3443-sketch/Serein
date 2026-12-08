@@ -5,14 +5,18 @@ It never reads original messages or Narrative prose and never creates an Arc.
 """
 
 import asyncio
+from contextvars import ContextVar
 import json
 import logging
 import re
 
 from .compat.events import project_events
 from .compat.narratives import Narratives
+from .core.source_state import active_document_clause, is_document_active
 from .core.store import Store, encode, now
 from .deployment import task_model
+
+_active_task_context: ContextVar[list | None] = ContextVar('arc_linking_active_task', default=None)
 
 
 SYSTEM_PROMPT = """你只判断一条已经正式落库的 Event 是否属于某条已有 Arc。
@@ -107,14 +111,48 @@ async def _model_decision(settings,event,candidates,invoke_model=None):
     return normalize_decision(json.loads(fenced[1] if fenced else content),candidates)
 
 
+def _document_is_live(conn, document_id):
+    if not document_id or not is_document_active(conn, document_id):
+        return False
+    if conn.execute('SELECT 1 FROM deletions WHERE document_id=?', (document_id,)).fetchone() is not None:
+        return False
+    row = conn.execute('SELECT lifecycle FROM documents WHERE id=?', (document_id,)).fetchone()
+    return row is not None and row['lifecycle'] == 'active'
+
+
+def _active_candidates(store, candidates):
+    """Verify every candidate Arc in the snapshot is still present and active."""
+    rolls = Narratives(store)
+    active = {}
+    for item in candidates or ():
+        arc_key = str(item.get('arc_key') or '').strip()
+        nid = str(item.get('narrative_id') or '').strip()
+        if nid and not _document_is_live(store.conn, nid):
+            return None
+        arc = rolls.read_by_arc_key(arc_key) if arc_key else {'status': 'not_found'}
+        if arc.get('status') != 'ok' or str(arc.get('lifecycle') or 'active') != 'active':
+            return None
+        arc_nid = str(arc.get('narrative_id') or '').strip()
+        if not arc_nid or (nid and arc_nid != nid) or not _document_is_live(store.conn, arc_nid):
+            return None
+        active[arc_key] = arc
+    return active
+
+
 def _finish(database,row,candidates,decision):
     with Store(database) as store,store.transaction(immediate=True):
         queued=store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?',(row['event_id'],)).fetchone()
+        if (not queued or queued['status']!='pending'
+                or queued['event_fingerprint']!=row['event_fingerprint']
+                or ('attempts' in row and queued['attempts']!=row['attempts'])):
+            return {'status':'unchanged','event_id':row['event_id']}
+        if not is_document_active(store.conn, row['event_id']):
+            return {'status':'unchanged','event_id':row['event_id']}
+        active_arcs=_active_candidates(store, candidates)
+        if active_arcs is None:
+            return {'status':'unchanged','reason':'stale_candidates','event_id':row['event_id']}
         fact=store.conn.execute("SELECT fingerprint,status,item_type FROM fact_events WHERE item_id=?",(row['event_id'],)).fetchone()
         current=store.read(row['event_id'])
-        if (not queued or queued['status']!='pending'
-                or queued['event_fingerprint']!=row['event_fingerprint']):
-            return {'status':'unchanged','event_id':row['event_id']}
         if (not fact or fact['item_type']!='event' or fact['status']!='active' or fact['fingerprint']!=row['event_fingerprint']
                 or not current or current['lifecycle']!='active'):
             decision={'action':'unassigned','arc_key':'','reason':'Event 已变化或不再有效'}
@@ -128,9 +166,12 @@ def _finish(database,row,candidates,decision):
             if existing and decision['arc_key'] not in existing:
                 decision={'action':'unassigned','arc_key':'','reason':'Event 已归入另一条 Arc'}
             elif not existing:
-                arc=Narratives(store).read_by_arc_key(decision['arc_key'])
-                if arc.get('status')!='ok' or str(arc.get('lifecycle') or 'active')!='active':
-                    raise ValueError('候选 Arc 已变化，请重新判断')
+                arc=active_arcs.get(decision['arc_key'])
+                if arc is None:
+                    arc=Narratives(store).read_by_arc_key(decision['arc_key'])
+                    if (arc.get('status')!='ok' or str(arc.get('lifecycle') or 'active')!='active'
+                            or not _document_is_live(store.conn, str(arc.get('narrative_id') or '').strip())):
+                        return {'status':'unchanged','reason':'stale_candidates','event_id':row['event_id']}
                 if row['event_id'] in set(map(str,arc.get('excluded_event_ids') or [])):
                     decision={'action':'unassigned','arc_key':'','reason':'该 Event 已从候选 Arc 明确撤出'}
                 else:
@@ -143,28 +184,57 @@ def _finish(database,row,candidates,decision):
         return {'status':status,'event_id':row['event_id'],'arc_key':decision.get('arc_key','')}
 
 
+def _mark_error(database, row, error, candidates=()):
+    with Store(database) as store, store.transaction(immediate=True):
+        queued = store.conn.execute('SELECT * FROM pipeline_arc_links WHERE event_id=?', (row['event_id'],)).fetchone()
+        if (not queued or queued['status'] != 'pending'
+                or queued['event_fingerprint'] != row['event_fingerprint']
+                or ('attempts' in row and queued['attempts'] != row['attempts'])):
+            return False
+        if not _document_is_live(store.conn, row['event_id']):
+            return False
+        if _active_candidates(store, candidates) is None:
+            return False
+        cursor = store.conn.execute(
+            "UPDATE pipeline_arc_links SET status='error',attempts=attempts+1,error=?,updated_at=? "
+            "WHERE event_id=? AND status='pending' AND event_fingerprint=? AND attempts=?",
+            (str(error)[:500], now(), row['event_id'], row['event_fingerprint'], queued['attempts']),
+        )
+        return cursor.rowcount == 1
+
+
 async def process(settings, *, invoke_model=None):
     initialize(settings.database)
     with Store(settings.database,read_only=True) as store:
-        row=store.conn.execute("SELECT * FROM pipeline_arc_links WHERE status='pending' ORDER BY created_at,event_id LIMIT 1").fetchone()
-        if not row:return {'status':'waiting','processed':0}
-        event=store.read(row['event_id'])
-        if not event:
-            candidates=[];decision={'action':'unassigned','arc_key':'','reason':'Event 不存在'}
-        else:
-            candidates=candidate_arcs(store,event)
-            decision=({'action':'unassigned','arc_key':'','reason':'没有命中已有 Arc 的检索词'} if not candidates
-                      else await _model_decision(settings,event,candidates,invoke_model))
-    return {**_finish(settings.database,dict(row),candidates,decision),'processed':1}
+        active_doc = active_document_clause(store.conn, 'event_id')
+        queued_row=store.conn.execute(f"SELECT * FROM pipeline_arc_links WHERE status='pending' AND {active_doc} ORDER BY created_at,event_id LIMIT 1").fetchone()
+        if not queued_row:return {'status':'waiting','processed':0}
+        row=dict(queued_row)
+        loaded=store.read(row['event_id'])
+        event=({'id':loaded['id'],'title':loaded['title'],'body_md':loaded['body_md']} if loaded else None)
+        candidates=candidate_arcs(store,event) if event else []
+    context = _active_task_context.get()
+    if context is not None:
+        context[:] = [row, candidates]
+    if not event:
+        decision={'action':'unassigned','arc_key':'','reason':'Event 不存在'}
+    elif not candidates:
+        decision={'action':'unassigned','arc_key':'','reason':'没有命中已有 Arc 的检索词'}
+    else:
+        decision=await _model_decision(settings,event,candidates,invoke_model)
+    return {**_finish(settings.database,row,candidates,decision),'processed':1}
 
 
 async def run(settings):
     while True:
-        try:await process(settings)
+        context = []
+        token = _active_task_context.set(context)
+        try:
+            await process(settings)
         except Exception as error:
             logging.getLogger(__name__).exception('Arc linking failed; Event remains unbound')
-            with Store(settings.database) as store:
-                row=store.conn.execute("SELECT event_id FROM pipeline_arc_links WHERE status='pending' ORDER BY created_at,event_id LIMIT 1").fetchone()
-                if row:store.conn.execute("UPDATE pipeline_arc_links SET status='error',attempts=attempts+1,error=?,updated_at=? WHERE event_id=?",
-                    (str(error)[:500],now(),row[0]))
+            if context:
+                _mark_error(settings.database, context[0], error, context[1])
+        finally:
+            _active_task_context.reset(token)
         await asyncio.sleep(15)
