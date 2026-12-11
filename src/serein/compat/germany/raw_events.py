@@ -393,7 +393,9 @@ class RawEventStore:
         finally:
             conn.close()
 
-    def _insert_event_on_connection(self, conn: sqlite3.Connection, event: dict[str, Any]) -> tuple[str, int | None]:
+    def _insert_event_on_connection(
+        self, conn: sqlite3.Connection, event: dict[str, Any], *, strict_fts: bool = False,
+    ) -> tuple[str, int | None]:
         """Use the caller's write transaction, including its FTS and progress writes."""
         if raw_lifecycle(conn, event["source"], event["source_event_id"]) == "tombstoned":
             return "tombstoned", None
@@ -436,6 +438,8 @@ class RawEventStore:
                         ),
                     )
                 except sqlite3.OperationalError as exc:
+                    if strict_fts:
+                        raise
                     logger.warning("raw_events FTS insert failed: %s", exc)
             return "inserted", row_id
         row_id = self._find_existing_id(conn, event)
