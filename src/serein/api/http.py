@@ -184,6 +184,8 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
     app.include_router(export_routes(settings, auth))
     from .extensions import routes as extension_routes
     app.include_router(extension_routes(application, auth))
+    from .raw_archive import routes as raw_routes
+    app.include_router(raw_routes(settings, auth, enabled=live))
     if live:
         from .companion import routes as companion_routes
         app.include_router(companion_routes(settings, auth))
@@ -206,8 +208,6 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         app.include_router(personal_routes(settings, auth))
         from .live import routes
         app.include_router(routes(settings, services, auth))
-        from .raw_archive import routes as raw_routes
-        app.include_router(raw_routes(settings, auth))
         from .pipeline_progress import routes as pipeline_progress_routes
         app.include_router(pipeline_progress_routes(settings, auth))
         from .notebook import routes as notebook_routes
