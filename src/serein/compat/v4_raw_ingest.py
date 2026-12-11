@@ -11,6 +11,7 @@ from ..core.store import digest, encode
 
 CLIENT = "cheng-lichuan-gateway-v4"
 VERSION = 1
+_RAW_KEY_PREFIX = "serein:raw_ingest:"
 _HASH_PREFIX = "v4:raw:1:"
 _ENVELOPE_FIELDS = {"client", "source", "session_id", "events"}
 _ROW_FIELDS = {"source_event_id", "conversation_id", "role", "created_at", "text"}
@@ -26,6 +27,12 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 class InvalidProjection(ValueError):
     def __init__(self):
         super().__init__("invalid_projection")
+
+
+def has_v4_intent(body, idempotency_keys):
+    return body.get("client") == CLIENT or any(
+        key.startswith(_RAW_KEY_PREFIX) for key in idempotency_keys
+    )
 
 
 def _matches(pattern, value):
@@ -48,45 +55,49 @@ def _reply(event_id, status, *, projection_digest=None, raw_id=None):
     return (200 if confirmed else 409), {"ok": confirmed, "items": [item]}
 
 
-def _parse(body, idempotency_keys):
-    source, events = body.get("source"), body.get("events")
-    if not _matches(_SOURCE, source) or not isinstance(events, list) or len(events) != 1:
-        raise InvalidProjection()
-    event = events[0]
-    if not isinstance(event, dict) or not _matches(_MESSAGE_ID, event.get("source_event_id")):
-        raise InvalidProjection()
-    event_id = event["source_event_id"]
-    if idempotency_keys != [f"serein:raw_ingest:{source}:{event_id}"]:
-        raise InvalidProjection()
+def _unconfirmed_identity_conflict():
+    # A conflict without independently verified proof must be terminal in V4.
+    return 422, {"detail": "unconfirmed_identity_conflict"}
 
-    # The client's explicit marker opts in. Unsupported versions and additional
-    # metadata must never be ingested as if they were the same projection.
-    version = event.get("projection_version")
-    if (body.keys() != _ENVELOPE_FIELDS or event.keys() != _PROJECTION_FIELDS | {"projection_digest"}
-            or type(version) is not int or version != VERSION):
-        return source, event_id, None
 
-    session, seq = body["session_id"], event["seq"]
-    text, created_at = event["text"], event["created_at"]
-    if (not _matches(_CONVERSATION_ID, session) or event["conversation_id"] != session
-            or not _matches(_TURN_ID, event["turn_id"]) or type(seq) is not int or not 0 < seq < 2**63
-            or event["role"] not in ("user", "assistant")
+def _validated_digest(fields, session):
+    version, seq = fields["projection_version"], fields["seq"]
+    text, created_at = fields["text"], fields["created_at"]
+    if (type(version) is not int or version != VERSION
+            or not _matches(_MESSAGE_ID, fields["source_event_id"])
+            or not _matches(_CONVERSATION_ID, session) or fields["conversation_id"] != session
+            or not _matches(_TURN_ID, fields["turn_id"]) or type(seq) is not int or not 0 < seq < 2**63
+            or fields["role"] not in ("user", "assistant")
             or not isinstance(text, str) or not text or text.isspace()
-            or not isinstance(created_at, str) or len(created_at) > 80
-            or not _matches(_DIGEST, event["projection_digest"])):
+            or not isinstance(created_at, str) or len(created_at) > 80):
         raise InvalidProjection()
-    fields = {key: event[key] for key in _PROJECTION_FIELDS}
     try:
         if datetime.fromisoformat(created_at).utcoffset() is None:
             raise InvalidProjection()
-        computed = _projection_digest(fields)
+        return _projection_digest(fields)
     except (ValueError, OverflowError):
         raise InvalidProjection() from None
-    return source, event_id, (session, fields, computed, event["projection_digest"])
+
+
+def _parse(body, idempotency_keys):
+    if body.keys() != _ENVELOPE_FIELDS or body["client"] != CLIENT:
+        raise InvalidProjection()
+    source, events = body["source"], body["events"]
+    if not _matches(_SOURCE, source) or not isinstance(events, list) or len(events) != 1:
+        raise InvalidProjection()
+    event = events[0]
+    if not isinstance(event, dict) or event.keys() != _PROJECTION_FIELDS | {"projection_digest"}:
+        raise InvalidProjection()
+    event_id, supplied = event["source_event_id"], event["projection_digest"]
+    if (not _matches(_MESSAGE_ID, event_id) or not _matches(_DIGEST, supplied)
+            or idempotency_keys != [f"{_RAW_KEY_PREFIX}{source}:{event_id}"]):
+        raise InvalidProjection()
+    fields = {key: event[key] for key in _PROJECTION_FIELDS}
+    return source, fields, _validated_digest(fields, body["session_id"]), supplied
 
 
 def _saved_digest(row):
-    if row["id"] <= 0 or row["client"] != CLIENT or row["session_id"] != row["conversation_id"]:
+    if row["id"] <= 0 or row["client"] != CLIENT:
         return None
     stored_hash = row["event_hash"]
     if not isinstance(stored_hash, str) or not stored_hash.startswith(_HASH_PREFIX):
@@ -97,18 +108,15 @@ def _saved_digest(row):
                 or row["metadata_json"] != encode(metadata)):
             return None
         fields = {**metadata, **{key: row[key] for key in _ROW_FIELDS}}
-        computed = _projection_digest(fields)
+        computed = _validated_digest(fields, row["session_id"])
     except (ValueError, TypeError, RecursionError):
         return None
     return computed if stored_hash == _HASH_PREFIX + computed else None
 
 
 def ingest(archive, body, idempotency_keys):
-    source, event_id, projection = _parse(body, idempotency_keys)
-    if projection is None:
-        return _reply(event_id, "conflict")
-
-    session, fields, computed, supplied = projection
+    source, fields, computed, supplied = _parse(body, idempotency_keys)
+    event_id, session = fields["source_event_id"], fields["conversation_id"]
     # The write lock covers the lifecycle check, stable identity lookup and raw/FTS insert.
     # Exiting the connection context commits before the HTTP response can be sent.
     with closing(archive._connect()) as conn, conn:
@@ -122,6 +130,8 @@ def ingest(archive, body, idempotency_keys):
         ).fetchone()
         if row is not None:
             saved = _saved_digest(row)
+            if saved is None:
+                return _unconfirmed_identity_conflict()
             if saved == computed == supplied:
                 return _reply(event_id, "duplicate", projection_digest=saved, raw_id=row["id"])
             return _reply(event_id, "conflict", projection_digest=saved)
@@ -135,6 +145,8 @@ def ingest(archive, body, idempotency_keys):
                      event_hash=_HASH_PREFIX + computed,
                      metadata_json=encode({key: fields[key] for key in _PROJECTION_METADATA}))
         status, raw_id = archive._insert_event_on_connection(conn, event, strict_fts=True)
+        if status == "tombstoned":
+            return _reply(event_id, "tombstoned")
         if status != "inserted":
-            return _reply(event_id, "tombstoned" if status == "tombstoned" else "conflict")
+            return _unconfirmed_identity_conflict()
         return _reply(event_id, "inserted", projection_digest=computed, raw_id=raw_id)

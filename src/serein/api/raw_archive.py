@@ -32,9 +32,10 @@ def _receive(archive, content, headers):
         raise HTTPException(422, "invalid_raw_request") from None
     if not isinstance(body, dict):
         raise HTTPException(422, "invalid_raw_request")
-    if body.get("client") == v4_raw_ingest.CLIENT:
+    idempotency_keys = headers.getlist("Idempotency-Key")
+    if v4_raw_ingest.has_v4_intent(body, idempotency_keys):
         try:
-            status, result = v4_raw_ingest.ingest(archive, body, headers.getlist("Idempotency-Key"))
+            status, result = v4_raw_ingest.ingest(archive, body, idempotency_keys)
         except v4_raw_ingest.InvalidProjection:
             raise HTTPException(422, "invalid_projection") from None
         return JSONResponse(result, status_code=status)
