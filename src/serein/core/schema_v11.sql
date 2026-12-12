@@ -53,6 +53,16 @@ CREATE TABLE source_restore_documents (
 
 CREATE INDEX source_restore_documents_by_source ON source_restore_documents(source, source_event_id);
 
+-- Historical replacement edges survive lifecycle changes at either endpoint.
+CREATE TABLE source_lifecycle_replacements (
+    source TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    replacement_source TEXT NOT NULL,
+    replacement_source_event_id TEXT NOT NULL,
+    PRIMARY KEY (source, source_event_id),
+    CHECK ((source, source_event_id) != (replacement_source, replacement_source_event_id))
+) WITHOUT ROWID;
+
 -- Retiring a route must preserve enough identity to erase its producer later.
 CREATE TABLE source_lifecycle_pipeline_proofs (
     source TEXT NOT NULL,

@@ -129,6 +129,55 @@ def raw_lifecycle(conn, source, source_event_id):
     return restored
 
 
+class ReplacementError(ValueError):
+    """A stable source replacement would contradict the stored history."""
+
+
+_MAX_REPLACEMENT_DEPTH = 256
+
+
+def source_replacement(conn, identity):
+    rows = conn.execute(
+        "SELECT replacement_source,replacement_source_event_id FROM source_lifecycle_replacements "
+        "WHERE source=? AND source_event_id=? "
+        "UNION SELECT source,replacement_source_event_id FROM source_lifecycle_sources "
+        "WHERE source=? AND source_event_id=? AND lifecycle='superseded' "
+        "UNION SELECT replacement_source,replacement_source_event_id FROM source_restore_guards "
+        "WHERE source=? AND source_event_id=? AND lifecycle='superseded'",
+        identity * 3,
+    ).fetchall()
+    if len(rows) > 1:
+        raise ReplacementError("replacement_conflict")
+    return tuple(rows[0]) if rows else None
+
+
+def check_replacement(identity, replacement, current, *, edge_of, is_active):
+    if current is not None and current != replacement:
+        raise ReplacementError("replacement_conflict")
+    # Walk history only to detect a cycle. Availability is checked at the
+    # direct target when establishing a new edge. No body is read here.
+    visited = {identity}
+    target = replacement
+    for _ in range(_MAX_REPLACEMENT_DEPTH):
+        if target in visited:
+            raise ReplacementError("replacement_cycle")
+        visited.add(target)
+        target = edge_of(target)
+        if target is None:
+            break
+    else:
+        raise ReplacementError("replacement_depth_exceeded")
+    if current is None and not is_active(replacement):
+        raise ReplacementError("replacement_unavailable")
+
+
+def remember_replacement(conn, identity, replacement):
+    conn.execute(
+        "INSERT INTO source_lifecycle_replacements VALUES (?,?,?,?) "
+        "ON CONFLICT(source,source_event_id) DO NOTHING", (*identity, *replacement),
+    )
+
+
 def raw_ingest_block(conn, source, source_event_id):
     if raw_lifecycle(conn, source, source_event_id) == "tombstoned":
         return "tombstoned"

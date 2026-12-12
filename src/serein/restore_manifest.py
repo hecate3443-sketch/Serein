@@ -185,7 +185,7 @@ def _opened_path(descriptor):
         return Path(os.readlink(f"/proc/self/fd/{descriptor}"))
     import fcntl
     if hasattr(fcntl, "F_GETPATH"):
-        return Path(os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b"\\0", 1)[0]))
+        return Path(os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b"\x00", 1)[0]))
     raise OSError("opened file path unavailable")
 
 
@@ -203,7 +203,10 @@ def _check_head_handle(file, original, settings):
     # NTFS name or a junction. Compare both the apparent and opened locations.
     managed = _managed_roots(settings)
     physical = {root.resolve() for root in managed}
-    if any(original.is_relative_to(root) for root in managed) or any(actual.is_relative_to(root) for root in physical):
+    apparent = Path(os.path.normpath(os.path.abspath(original)))
+    apparent_roots = {Path(os.path.normpath(os.path.abspath(root))) for root in managed}
+    if any(apparent.is_relative_to(root) for root in apparent_roots) or any(
+            actual.is_relative_to(root) for root in physical):
         raise RestoreError("head_path_not_external")
     ancestors = {(parent_info.st_dev, parent_info.st_ino)
                  for parent_info in (parent.stat() for parent in actual.parents)}

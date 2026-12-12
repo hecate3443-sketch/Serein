@@ -4,6 +4,7 @@ The caller owns the write transaction. Optional feature tables are never created
 by a lifecycle request.
 """
 
+from collections import defaultdict
 import json
 import re
 
@@ -40,6 +41,19 @@ _BODY_BATCHES = (
     ("pipeline_media", "batch_id", ""),
 )
 _BODY_JOBS = ("pipeline_attempts", "pipeline_job_failures")
+_PAYLOADS_BY_OWNER = (
+    ("batches", _BODY_BATCHES),
+    ("jobs", tuple((table, "job_id", "") for table in _BODY_JOBS)),
+    ("routes", (
+        ("pipeline_routes", "raw_id", "WHERE route_json!='{}'"),
+        ("pipeline_route_provenance", "raw_id", "WHERE route_json!='{}'"),
+    )),
+    ("tracks", (("pipeline_tracks", "id", "WHERE card_json!='{}'"),)),
+    ("documents", (
+        ("pipeline_event_details", "event_id", "WHERE details_json!='{}'"),
+        ("pipeline_arc_links", "event_id", ""),
+    )),
+)
 
 
 class DependenciesUnproven(ValueError):
@@ -50,22 +64,34 @@ def _tables(conn):
     return {row[0] for row in conn.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
 
 
-def unproven_legacy_pipeline(conn, *, batches=(), jobs=(), tables=None):
-    tables = _tables(conn) if tables is None else tables
+def _job_batch_ids(job_id, batch_ids):
+    if not isinstance(job_id, str):
+        raise DependenciesUnproven("pipeline_dependencies_unproven")
+    # A batch ID may itself contain colons. Each exact prefix ending at a
+    # colon is a candidate until an explicit pipeline_jobs batch_id is known.
+    return {job_id[:index] for index, char in enumerate(job_id)
+            if char == ":" and job_id[:index] in batch_ids}
+
+
+def unproven_legacy_pipeline(conn, *, identity=None, dependencies=None):
+    target = "AND (s.source,s.source_event_id)=(?,?) " if identity is not None else ""
     legacy = conn.execute(
         "SELECT 1 FROM source_lifecycle_sources s WHERE NOT EXISTS ("
         "SELECT 1 FROM source_lifecycle_pipeline_proofs p WHERE p.source=s.source "
-        "AND p.source_event_id=s.source_event_id AND p.kind='complete') LIMIT 1"
+        f"AND p.source_event_id=s.source_event_id AND p.kind='complete') {target}LIMIT 1",
+        identity or (),
     ).fetchone()
     if not legacy:
         return False
     # An older retire operation could remove members from other producers as
     # well, so a batch's status or surviving edges alone do not prove coverage.
-    return any(row[0] not in batches for table, column, where in _BODY_BATCHES if table in tables
-               for row in conn.execute(f"SELECT DISTINCT {column} FROM main.{table} {where}")) or any(
-        row[0] not in jobs for table in _BODY_JOBS if table in tables
-        for row in conn.execute(f"SELECT DISTINCT job_id FROM main.{table}")
-    )
+    tables = _tables(conn) if dependencies is None else dependencies.tables
+    for owner, group in _PAYLOADS_BY_OWNER:
+        covered = () if dependencies is None else getattr(dependencies, owner)
+        if any(row[0] not in covered for table, column, where in group if table in tables
+               for row in conn.execute(f"SELECT DISTINCT {column} FROM main.{table} {where}")):
+            return True
+    return False
 
 
 def _json(value):
@@ -74,6 +100,42 @@ def _json(value):
 
 def _values(value):
     return value if isinstance(value, list) else [value]
+
+
+def _identity_fields(value, pipeline):
+    sources = [value[key] for key in ("source", "source_system") if value.get(key) not in (None, "")]
+    events = [value[key] for key in ("source_event_id", "message_id") if value.get(key) not in (None, "")]
+    legacy_event = value.get("source_message_id")
+    if not events and legacy_event not in (None, "") and (
+            not pipeline or isinstance(legacy_event, str) and not legacy_event.isdecimal()):
+        events.append(legacy_event)
+    return sources, events
+
+
+def _pipeline_members(value, path=(), sources=()):
+    """Find stable identities and legacy local IDs in a frozen batch or job."""
+    if isinstance(value, dict):
+        local_sources, events = _identity_fields(value, pipeline=True)
+        sources = local_sources or sources
+        stable = {(source, event) for source in sources for event in events
+                  if isinstance(source, str) and isinstance(event, str)}
+        if stable:
+            yield from stable
+        else:
+            keys = ({"id", "raw_id"} if path in _MESSAGE_PATHS else
+                    value.keys() & RAW_REFERENCE_FIELDS if path in _REFERENCE_PATHS else ())
+            for key in keys:
+                for item in _values(value.get(key)):
+                    if type(item) is int or isinstance(item, str) and item.isascii() and item.isdecimal():
+                        yield str(item)
+        for key, item in value.items():
+            yield from _pipeline_members(item, (*path, key), sources)
+    elif isinstance(value, list):
+        if len(value) == 3 and all(isinstance(item, str) for item in value) and value[0].startswith("v4:"):
+            yield value[0], value[2]
+        else:
+            for item in value:
+                yield from _pipeline_members(item, (*path, "*"), sources)
 
 
 class Dependencies:
@@ -94,7 +156,10 @@ class Dependencies:
         self.tracks = set()
         self.batches = {key for kind, key in saved if kind == "batch"}
         self.jobs = {key for kind, key in saved if kind == "job"}
-        self.provenance = []
+        self.shared_memberships = set()
+        self.shared_batches = set()
+        self.shared_routes = set()
+        self.ambiguous_jobs = set()
         self.routes = {self.raw_id} if raw else set()
         self.images = set()
         self.arcs = set()
@@ -113,12 +178,7 @@ class Dependencies:
 
     def _metadata_identity(self, value, pipeline=False):
         source, event = self.identity
-        sources = [value[key] for key in ("source", "source_system") if value.get(key) not in (None, "")]
-        events = [value[key] for key in ("source_event_id", "message_id") if value.get(key) not in (None, "")]
-        legacy_event = value.get("source_message_id")
-        if not events and legacy_event not in (None, "") and (
-                not pipeline or isinstance(legacy_event, str) and not legacy_event.isdecimal()):
-            events.append(legacy_event)
+        sources, events = _identity_fields(value, pipeline)
         if any(item != source for item in sources) or any(item != event for item in events):
             return None
         return bool(sources), bool(events)
@@ -213,9 +273,8 @@ class Dependencies:
                     for row in self.rows("pipeline_attempts", "job_id,output_text,error")]
         attempts.extend((row["job_id"], None, row["error"])
                         for row in self.rows("pipeline_job_failures", "job_id,error"))
-        batch_ids = {batch for batch, *_ in batches}
-        self.batches.update(row["operation_id"] for row in self.rows("raw_processing", "raw_id,operation_id")
-                            if self._local_id(row["raw_id"]) and row["operation_id"] in batch_ids)
+        processing = [(row["raw_id"], row["operation_id"])
+                      for row in self.rows("raw_processing", "raw_id,operation_id")]
         pending = [(row["batch_id"], _json(row["source_ids_json"]))
                    for row in self.rows("pipeline_pending_materials", "batch_id,source_ids_json")]
         tracks = [(row["id"], _json(row["card_json"])) for row in self.rows("pipeline_tracks")]
@@ -225,7 +284,17 @@ class Dependencies:
         edges = list(self._document_edges())
         origins = [(row["item_id"], row["origin_id"]) for row in self.rows("fact_events", "item_id,origin_id")]
 
-        for row in self.rows("pipeline_media", "batch_id,source_message_id,sha256"):
+        media = list(self.rows("pipeline_media", "batch_id,source_message_id,sha256"))
+        memberships = list(self.conn.execute(
+            f"SELECT source,source_event_id,dependency_id FROM {_PROOFS} WHERE kind='batch'"))
+        batch_ids = ({batch for batch, *_ in batches} | {batch for _, batch, *_ in jobs}
+                     | {batch for _, batch, _ in provenance} | {batch for batch, _ in pending}
+                     | {row["batch_id"] for row in media} | {batch for _, _, batch in memberships})
+        mirrored = {job: batch for job, batch, *_ in jobs}
+        parents = {job: {mirrored[job]} if job in mirrored else _job_batch_ids(job, batch_ids)
+                   for job, _, _ in attempts}
+        self.batches.update(batch for raw_id, batch in processing if self._local_id(raw_id) and batch in batch_ids)
+        for row in media:
             if self._local_id(row["source_message_id"]):
                 self.batches.add(row["batch_id"])
                 self.images.add(row["sha256"])
@@ -248,12 +317,12 @@ class Dependencies:
                 self.refers(payload, pipeline=True, literal=True) for payload in payloads))
             self.jobs.update(job for job, batch, *_ in jobs if batch in self.batches)
             self.jobs.update(job for job, output, error in attempts if (
-                job.rpartition(":")[0] in self.batches or self.refers(output, literal=True)
-                or self.refers(error, literal=True)))
+                parents[job] & self.batches or self.refers(output, literal=True) or self.refers(error, literal=True)))
+            self.batches.update(next(iter(parents[job])) for job in parents.keys() & self.jobs
+                                if len(parents[job]) == 1)
             for raw_id, batch, route in provenance:
                 if self._local_id(raw_id) or self.refers(route, pipeline=True):
                     self.batches.add(batch)
-                if batch in self.batches:
                     self.routes.add(raw_id)
             self.routes.update(raw_id for raw_id, route in routes.items() if self.refers(route, pipeline=True))
             target_route = routes.get(self.raw_id)
@@ -272,7 +341,9 @@ class Dependencies:
             if after == before:
                 break
 
-        self.provenance = [(raw_id, batch) for raw_id, batch, _ in provenance if raw_id in self.routes]
+        self.ambiguous_jobs = {job for job in self.jobs & parents.keys() if len(parents[job]) > 1}
+        self._record_batch_members(batches, jobs, attempts, parents, provenance, processing,
+                                   pending, media, memberships)
         for row in self.rows("historical_works", "id,metadata_json"):
             if self.refers(_json(row["metadata_json"]), routing=False):
                 self.works.add(row["id"])
@@ -283,23 +354,84 @@ class Dependencies:
                 if isinstance(registry, dict) and isinstance(registry.get("arc_key"), str):
                     self.arcs.add(registry["arc_key"])
 
-    def require_pipeline_proof(self):
-        if unproven_legacy_pipeline(self.conn, batches=self.batches, jobs=self.jobs, tables=self.tables):
+    def _record_batch_members(self, batches, jobs, attempts, parents, provenance, processing,
+                              pending, media, memberships):
+        local = {str(row["id"]): (row["source"], row["source_event_id"])
+                 for row in self.rows("raw_events", "id,source,source_event_id")}
+        self.shared_routes = {raw_id for raw_id in self.routes
+                              if local.get(str(raw_id), self.identity) != self.identity}
+        self.routes.difference_update(self.shared_routes)
+        if not self.batches:
+            return
+        members = defaultdict(set)
+        for batch, *payloads in batches:
+            if batch in self.batches:
+                members[batch].update(member for payload in payloads for member in _pipeline_members(payload))
+        for _, batch, *payloads in jobs:
+            if batch in self.batches:
+                members[batch].update(member for payload in payloads for member in _pipeline_members(payload))
+        for job, output, error in attempts:
+            for batch in parents[job] & self.batches:
+                for payload in (output, error):
+                    if isinstance(payload, str) and payload.startswith(("[", "{")):
+                        try:
+                            value = json.loads(payload)
+                        except ValueError:
+                            continue
+                        members[batch].update(_pipeline_members(value))
+        for raw_id, batch, payload in provenance:
+            if batch in self.batches:
+                members[batch].update(_pipeline_members(payload))
+                members[batch].add(str(raw_id))
+        for raw_id, batch in processing:
+            if batch in self.batches:
+                members[batch].add(str(raw_id))
+        for batch, ids in pending:
+            if batch in self.batches:
+                members[batch].update(str(raw_id) for raw_id in ids)
+        for row in media:
+            if row["batch_id"] in self.batches:
+                members[row["batch_id"]].add(str(row["source_message_id"]))
+        for source, event, batch in memberships:
+            if batch in self.batches:
+                members[batch].add((source, event))
+
+        for batch, values in members.items():
+            for value in values:
+                member = local.get(value) if isinstance(value, str) else value
+                if member == self.identity:
+                    continue
+                if member is None and self.identity in values:
+                    # A complete stable identity is stronger than a local row
+                    # number left over from a missing original.
+                    continue
+                self.shared_batches.add(batch)
+                if member is not None and member[1]:
+                    self.shared_memberships.add((*member, "batch", batch))
+        self.routes.update(raw_id for raw_id, batch, _ in provenance if batch in self.batches
+                           and self.identity in members[batch] and str(raw_id) not in local)
+
+    def require_pipeline_proof(self, *, erase=False):
+        if erase and (self.shared_routes or self.ambiguous_jobs or self._has_pipeline_payloads(self.shared_batches)):
+            raise DependenciesUnproven("pipeline_dependencies_shared")
+        if unproven_legacy_pipeline(self.conn, identity=self.identity, dependencies=self):
             raise DependenciesUnproven("pipeline_dependencies_unproven")
 
-    def persist_pipeline_proof(self):
-        self.require_pipeline_proof()
-        entries = [(*self.identity, "complete", "")]
+    def _has_pipeline_payloads(self, batches, jobs=()):
+        if not batches and not jobs:
+            return False
+        if any(row[0] in batches for table, column, where in _BODY_BATCHES if table in self.tables
+               for row in self.conn.execute(f"SELECT DISTINCT {column} FROM main.{table} {where}")):
+            return True
+        mirrored = {row["id"]: row["batch_id"] for row in self.rows("pipeline_jobs", "id,batch_id")}
+        return any(job in jobs or (mirrored[job] in batches if job in mirrored else _job_batch_ids(job, batches))
+                   for table in _BODY_JOBS for (job,) in self.rows(table, "DISTINCT job_id"))
+
+    def persist_pipeline_proof(self, *, erase=False):
+        self.require_pipeline_proof(erase=erase)
+        entries = [(*self.identity, "complete", ""), *self.shared_memberships]
         entries.extend((*self.identity, kind, key) for kind, keys in (("batch", self.batches), ("job", self.jobs))
                        for key in keys)
-        # A shared batch can lose the edges of other raw members during
-        # retirement. Preserve those memberships under each member's identity.
-        for raw_id, batch in self.provenance:
-            identity = self.conn.execute("SELECT source,source_event_id FROM raw_events WHERE id=?", (raw_id,)).fetchone()
-            if identity is None:
-                raise DependenciesUnproven("pipeline_dependencies_unproven")
-            if identity[1]:
-                entries.append((*identity, "batch", batch))
         if any(kind != "complete" and (not isinstance(key, str) or not _PIPELINE_ID.fullmatch(key))
                for _, _, kind, key in entries):
             raise DependenciesUnproven("pipeline_dependencies_unproven")
@@ -313,7 +445,7 @@ class Dependencies:
         self._remove("pipeline_track_events", "event_id", self.documents)
         self._remove("pipeline_arc_links", "event_id", self.documents)
 
-        if self.batches:
+        if self.batches and "pipeline_batches" in self.tables:
             payload = ",input_json='{}',result_json=NULL" if erase else ""
             self.conn.executemany(
                 f"UPDATE pipeline_batches SET status=?{payload} WHERE id=?",
@@ -323,7 +455,6 @@ class Dependencies:
         if erase:
             self._remove("pipeline_attempts", "job_id", self.jobs)
             self._remove("pipeline_job_failures", "job_id", self.jobs)
-            self._remove("pipeline_jobs", "batch_id", self.batches)
             self._remove("pipeline_jobs", "id", self.jobs)
             self._remove("pipeline_pending_materials", "batch_id", self.batches)
             self._remove("pipeline_media", "batch_id", self.batches)
@@ -332,9 +463,18 @@ class Dependencies:
             self._remove("raw_processing", "raw_id", [self.raw_id])
             still_held = {row[0] for row in self.rows("pipeline_image_holds", "sha256")}
             self._remove("pipeline_image_failures", "sha256", self.images - still_held)
+            if self._has_pipeline_payloads(self.batches, self.jobs):
+                raise DependenciesUnproven("pipeline_cleanup_incomplete")
         elif "pipeline_pending_materials" in self.tables:
             self.conn.executemany("UPDATE pipeline_pending_materials SET status=? WHERE batch_id=?",
                                   ((RETIRED_BATCH, key) for key in self.batches))
+        affected = (("pipeline_batches", "id"), ("pipeline_pending_materials", "batch_id"))
+        if any(row[0] in self.batches for table, key in affected if table in self.tables
+               for row in self.conn.execute(f"SELECT {key} FROM main.{table} WHERE status!=?", (RETIRED_BATCH,))):
+            raise DependenciesUnproven("pipeline_cleanup_incomplete")
+        if any(row[0] in self.routes for table in ("pipeline_routes", "pipeline_route_provenance")
+               for row in self.rows(table, "raw_id")):
+            raise DependenciesUnproven("pipeline_cleanup_incomplete")
 
     def _erase_evidence(self):
         bindings = {row["id"] for row in self.rows("evidence_bindings", "id,document_id,source_id")

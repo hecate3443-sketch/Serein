@@ -5,7 +5,10 @@ from contextvars import ContextVar
 import sqlite3
 from types import SimpleNamespace
 
-from .core.source_state import RAW_LIFECYCLE_TRIGGERS, RESTORE_GUARD_TRIGGERS, STATE_ORDER
+from .core.source_state import (
+    RAW_LIFECYCLE_TRIGGERS, RESTORE_GUARD_TRIGGERS, STATE_ORDER, ReplacementError,
+    check_replacement, remember_replacement, source_replacement,
+)
 from .core.store import now, restore_schema
 from .file_lock import exclusive_lock
 from .restore_manifest import GENESIS, RestoreError, read_bundle, read_head
@@ -46,12 +49,21 @@ def _journal(settings):
 def _database(settings, *, writable=False, journal=None):
     try:
         journal = _journal(settings) if journal is None else journal
+        if writable and journal.mode != "delete":
+            raise RestoreError("wal_requires_delete_mode")
         uri = journal.path.as_uri() + "?mode=rw" if writable else journal.readonly_uri()
         journal.unchanged()
         with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
-            if not writable:
+            if writable:
+                journal.unchanged()
+                conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                conn.execute("BEGIN EXCLUSIVE")
+                journal.unchanged()
+                if conn.execute("PRAGMA main.journal_mode").fetchone()[0] != "delete":
+                    raise RestoreError("durable_journal_unavailable")
+            else:
                 conn.execute("BEGIN")
             yield conn
             if not writable:
@@ -308,10 +320,10 @@ def status(settings):
             head = read_head(settings)
             result["head"] = {k: head[k] for k in ("ledger_id", "epoch", "seq", "record_hash", "key_id")}
             reason = _readiness(settings, conn, cursor, head)
-            if reason:
-                result["reason"] = reason
-            else:
-                result["status"] = "ready"
+        if reason:
+            result["reason"] = reason
+        else:
+            result["status"] = "ready"
     except RestoreError as exc:
         result["reason"] = str(exc)
     return result
@@ -343,17 +355,13 @@ def _put_cursor(conn, config, seq, record_hash, *, last):
 
 
 def _stored_state(conn, identity):
-    rows = [tuple(row) for row in conn.execute(
-        "SELECT lifecycle,source,replacement_source_event_id,tombstone_id "
-        "FROM source_lifecycle_sources WHERE source=? AND source_event_id=? "
-        "UNION ALL SELECT lifecycle,replacement_source,replacement_source_event_id,tombstone_id "
-        "FROM source_restore_guards WHERE source=? AND source_event_id=?", identity * 2,
-    )]
-    if len({(source, event) for state, source, event, _ in rows if state == "superseded"}) > 1:
-        raise RestoreError("replacement_conflict")
-    state, source, event, tombstone = max(rows, key=lambda row: STATE_ORDER[row[0]],
-                                         default=("active", None, None, None))
-    return state, source if state == "superseded" else None, event, tombstone
+    rows = conn.execute(
+        "SELECT lifecycle,tombstone_id FROM source_lifecycle_sources WHERE source=? AND source_event_id=? "
+        "UNION ALL SELECT lifecycle,tombstone_id FROM source_restore_guards WHERE source=? AND source_event_id=?",
+        identity * 2,
+    ).fetchall()
+    state, tombstone = max(rows, key=lambda row: STATE_ORDER[row[0]], default=("active", None))
+    return state, source_replacement(conn, identity), tombstone
 
 
 def _next_state(conn, record, states):
@@ -362,37 +370,31 @@ def _next_state(conn, record, states):
             states[key] = _stored_state(conn, key)
         return states[key]
 
+    def is_active(key):
+        return (state_of(key)[0] == "active"
+                and conn.execute("SELECT 1 FROM main.sqlite_master WHERE name='raw_events' AND type='table'").fetchone()
+                and len(conn.execute("SELECT 1 FROM raw_events WHERE source=? AND source_event_id=? LIMIT 2",
+                                     key).fetchall()) == 1)
+
     identity = record["source"], record["source_event_id"]
-    current = state_of(identity)
     action = record["action"]
     state = ACTIONS[action]
-    related = (None, None)
-    if action == "supersede":
-        replacement = record["replacement"]
-        related = replacement["source"], replacement["source_event_id"]
-        if current[0] == "tombstoned":
-            raise RestoreError("replacement_target_unavailable")
-        if current[0] == "superseded" and current[1:3] != related:
-            raise RestoreError("replacement_conflict")
-        visited = {identity}
-        target = related
-        while True:
-            if target in visited:
-                raise RestoreError("replacement_cycle")
-            visited.add(target)
-            target_state = state_of(target)
-            if target_state[0] != "superseded":
-                break
-            target = target_state[1:3]
-        if (state_of(related)[0] != "active"
-                or not conn.execute("SELECT 1 FROM main.sqlite_master WHERE name='raw_events' AND type='table'").fetchone()
-                or len(conn.execute("SELECT 1 FROM raw_events WHERE source=? AND source_event_id=? LIMIT 2",
-                                    related).fetchall()) != 1):
-            raise RestoreError("replacement_unavailable")
+    try:
+        current = state_of(identity)
+        edge = current[1]
+        if action == "supersede":
+            replacement = record["replacement"]
+            related = replacement["source"], replacement["source_event_id"]
+            if current[0] == "tombstoned" and edge is None:
+                raise RestoreError("replacement_target_unavailable")
+            check_replacement(identity, related, edge, edge_of=lambda key: state_of(key)[1], is_active=is_active)
+            edge = related
+    except ReplacementError as exc:
+        raise RestoreError(str(exc)) from None
 
     if STATE_ORDER[current[0]] > STATE_ORDER[state]:
         return current
-    return state, *related, record.get("tombstone_id")
+    return state, edge, record.get("tombstone_id")
 
 
 def _apply_record(conn, settings, record):
@@ -405,25 +407,14 @@ def _apply_record(conn, settings, record):
         raw = rows[0] if rows else None
     else:
         raw = None
-    state, replacement_source, replacement_event, tombstone = _next_state(conn, record, {})
+    state, edge, tombstone = _next_state(conn, record, {})
+    erase = state == "tombstoned"
     deps = Dependencies(conn, raw, identity=identity)
     timestamp = now()
-    conn.execute(
-        "INSERT INTO source_restore_guards VALUES (?,?,?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(source,source_event_id) DO UPDATE SET lifecycle=excluded.lifecycle, "
-        "replacement_source=excluded.replacement_source, replacement_source_event_id=excluded.replacement_source_event_id, "
-        "tombstone_id=excluded.tombstone_id, ledger_id=excluded.ledger_id, epoch=excluded.epoch, seq=excluded.seq, "
-        "record_hash=excluded.record_hash",
-        (*identity, state, replacement_source, replacement_event, tombstone,
-         record["ledger_id"], record["epoch"], int(record["seq"]), record["record_hash"]),
-    )
     try:
         deps.discover()
-        deps.persist_pipeline_proof()
-        affected = deps.documents | deps.works
-        conn.executemany("INSERT OR IGNORE INTO source_restore_documents VALUES (?,?,?)",
-                         ((key, *identity) for key in sorted(affected)))
-        if state == "tombstoned":
+        deps.persist_pipeline_proof(erase=erase)
+        if erase:
             if settings.source.get("system") == identity[0]:
                 raise RestoreError("source_retained_externally")
             deps.erase(timestamp)
@@ -431,10 +422,26 @@ def _apply_record(conn, settings, record):
             deps.retire_pipeline(erase=False)
     except RestoreError:
         raise
-    except DependenciesUnproven:
-        raise RestoreError("pipeline_dependencies_unproven") from None
+    except DependenciesUnproven as exc:
+        raise RestoreError(str(exc)) from None
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         raise RestoreError("main_store_cleanup_blocked") from None
+
+    if edge is not None:
+        remember_replacement(conn, identity, edge)
+    replacement = edge if state == "superseded" else (None, None)
+    conn.execute(
+        "INSERT INTO source_restore_guards VALUES (?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(source,source_event_id) DO UPDATE SET lifecycle=excluded.lifecycle, "
+        "replacement_source=excluded.replacement_source, replacement_source_event_id=excluded.replacement_source_event_id, "
+        "tombstone_id=excluded.tombstone_id, ledger_id=excluded.ledger_id, epoch=excluded.epoch, seq=excluded.seq, "
+        "record_hash=excluded.record_hash",
+        (*identity, state, *replacement, tombstone,
+         record["ledger_id"], record["epoch"], int(record["seq"]), record["record_hash"]),
+    )
+    affected = deps.documents | deps.works
+    conn.executemany("INSERT OR IGNORE INTO source_restore_documents VALUES (?,?,?)",
+                     ((key, *identity) for key in sorted(affected)))
     conn.execute(
         "INSERT INTO source_restore_receipts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (int(record["seq"]), *(record[k] for k in _RECORD_RECEIPT_FIELDS), state, len(affected), timestamp),
@@ -482,22 +489,13 @@ def apply(settings, bundle, *, confirmation):
             cursor, pending = _plan(conn, settings, records, head)
         if pending or cursor is None or journal.mode == "delete":
             with _database(settings, writable=True, journal=journal) as conn:
-                if journal.mode != "delete":
-                    # Use SQLite's normal shared-memory connection for the
-                    # checkpoint. Exclusive WAL mode bypasses the existing
-                    # SHM mapping and can strand it after switching to DELETE.
-                    if read_head(settings) != head:
-                        raise RestoreError("head_changed")
-                    _plan(conn, settings, records, head)
-                    conn.execute("PRAGMA main.synchronous=FULL")
-                    if conn.execute("PRAGMA main.journal_mode=DELETE").fetchone()[0] != "delete":
-                        raise RestoreError("durable_journal_unavailable")
-                conn.execute("PRAGMA locking_mode=EXCLUSIVE")
-                conn.execute("BEGIN EXCLUSIVE")
-                conn.rollback()
                 if read_head(settings) != head:
                     raise RestoreError("head_changed")
                 cursor, pending = _plan(conn, settings, records, head)
+                # In DELETE mode this connection retains its exclusive
+                # SQLite lock between the per-record transactions.
+                conn.rollback()
+                journal.unchanged()
                 if pending or cursor is None:
                     _replay(conn, settings, pending, head)
         result = status(settings)
@@ -508,11 +506,8 @@ def _plan(conn, settings, records, head):
     _check_schema(conn)
     cursor = _cursor(conn, settings.restore, check_history=True)
     pending = _pending(conn, cursor, records, head)
-    if not pending:
-        if cursor is not None and cursor["state"] != "ready":
-            raise RestoreError("recovery_incomplete")
-        if unproven_legacy_pipeline(conn):
-            raise RestoreError("pipeline_dependencies_unproven")
+    if not pending and cursor is not None and cursor["state"] != "ready":
+        raise RestoreError("recovery_incomplete")
     states = {}
     for record in pending:
         identity = record["source"], record["source_event_id"]
