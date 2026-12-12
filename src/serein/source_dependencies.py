@@ -160,6 +160,7 @@ class Dependencies:
         self.shared_batches = set()
         self.shared_routes = set()
         self.ambiguous_jobs = set()
+        self.ambiguous_batch_members = False
         self.routes = {self.raw_id} if raw else set()
         self.images = set()
         self.arcs = set()
@@ -392,27 +393,39 @@ class Dependencies:
         for row in media:
             if row["batch_id"] in self.batches:
                 members[row["batch_id"]].add(str(row["source_message_id"]))
+        stable_batches = {batch for batch, values in members.items() if self.identity in values}
         for source, event, batch in memberships:
             if batch in self.batches:
                 members[batch].add((source, event))
 
+        historical_ids = {}
         for batch, values in members.items():
+            missing = {value for value in values if isinstance(value, str) and value not in local}
+            historical_id = None
+            # A live target already has an exact local ID. Only a missing
+            # target with stable payload evidence can account for one orphan.
+            if self.raw is None and batch in stable_batches and len(missing) == 1:
+                historical_id = next(iter(missing))
             for value in values:
+                if value == self.identity or self._local_id(value) or value == historical_id:
+                    continue
                 member = local.get(value) if isinstance(value, str) else value
-                if member == self.identity:
-                    continue
-                if member is None and self.identity in values:
-                    # A complete stable identity is stronger than a local row
-                    # number left over from a missing original.
-                    continue
                 self.shared_batches.add(batch)
                 if member is not None and member[1]:
                     self.shared_memberships.add((*member, "batch", batch))
-        self.routes.update(raw_id for raw_id, batch, _ in provenance if batch in self.batches
-                           and self.identity in members[batch] and str(raw_id) not in local)
+            if missing:
+                if historical_id is None or batch in self.shared_batches:
+                    self.ambiguous_batch_members = True
+                else:
+                    historical_ids[batch] = historical_id
+        if len(set(historical_ids.values())) > 1:
+            self.ambiguous_batch_members = True
+        self.routes.update(raw_id for raw_id, batch, _ in provenance if historical_ids.get(batch) == str(raw_id))
 
     def require_pipeline_proof(self, *, erase=False):
-        if erase and (self.shared_routes or self.ambiguous_jobs or self._has_pipeline_payloads(self.shared_batches)):
+        if self.ambiguous_batch_members or (
+            erase and (self.shared_routes or self.ambiguous_jobs or self._has_pipeline_payloads(self.shared_batches))
+        ):
             raise DependenciesUnproven("pipeline_dependencies_shared")
         if unproven_legacy_pipeline(self.conn, identity=self.identity, dependencies=self):
             raise DependenciesUnproven("pipeline_dependencies_unproven")

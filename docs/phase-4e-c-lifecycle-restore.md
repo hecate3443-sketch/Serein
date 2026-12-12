@@ -102,7 +102,7 @@ serein --config <config.toml> lifecycle-restore apply <bundle.json> --confirm SE
 
 清理沿用 4E-A 的来源关系与完整引文检查。在线生命周期和离线重放在移除追溯边之前共同登记无正文的 batch 和 job 编号。job 没有镜像行时，也按 batch ID 加冒号的完整前缀识别其尝试和失败记录。引用覆盖多个来源时保存各方归属。无法可靠拆分的共享载荷阻止隐私删除，返回 `pipeline_dependencies_shared`。清理和校验成功后才提交回执与游标。
 
-完整的 `（source, source_event_id）` 可以为缺失原话的当前动作提供归属证据。历史本地行号仅用于支持的字段和来源范围。对当前目标仍缺证据的历史载荷会阻止该动作。其它历史来源的歧义仍会阻止全局启动，已成功的无关动作可返回 `startup.status=blocked` 和 `pipeline_dependencies_unproven`，直至补齐证据。诊断只使用固定原因和对象标识。
+完整的 `（source, source_event_id）` 可以为缺失原话的当前动作提供归属证据。历史本地行号仅用于支持的字段和来源范围。原话仍在时，只认目标自身的本地行号。原话缺失且批次载荷有精确身份时，最多接纳一个已缺行的成员。多个缺行成员或混合归属会阻止清理。对当前目标仍缺证据的历史载荷会阻止该动作。其它历史来源的歧义仍会阻止全局启动，已成功的无关动作可返回 `startup.status=blocked` 和 `pipeline_dependencies_unproven`，直至补齐证据。诊断只使用固定原因和对象标识。
 
 已知共享导入原件或外部原话库仍持有目标时，回滚当前记录并报告原因。脱离任何可追踪来源的旧副本、历史备份、外部导出与索引仍有各自的保留边界。
 
@@ -124,3 +124,89 @@ WAL 与 SHM 的盐值无法证明它们属于当前主库。当前版本把非�
 Python 的检查上限为 512 MiB WAL、262,144 帧和 4 MiB SHM。上限适用于配套文件。检查读取主库头和可接受的空索引，拒绝时只返回固定原因。
 
 主库头无法辨别两个配套文件均被外部移除与 SQLite 正常关闭。独立签名 head 继续用于核对恢复游标。备份介质完整性和外部副本证明属于后续 C1-B 验收。
+
+### 将 WAL 转换为 DELETE
+
+1. 停止本实例的 Serein HTTP、MCP、后台任务和所有其他数据库使用者。保持停服，直到后面的恢复检查完成。SQLite 可以发现持锁的连接，停服仍需由运维方确认。
+2. 用本机实例的配置和文件来源核对主库与同目录的 `-wal`、`-shm`。从备份取库时，按同一份备份的文件清单或取得记录核对这组文件。文件名、页大小和盐值不足以证明它们属于同一实例。只有一件配套文件或归属无法确认时，先停止维护。
+3. 把以下代码保存为 `normalize-serein-journal.py`，用 Python 3.12 运行。参数必须是上一步核对的主库。已有干净的 DELETE 库可以重复运行，脚本会检查独占访问和配套文件。
+
+~~~python
+import argparse
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import stat
+
+
+def require(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+
+def sidecar_exists(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "sidecar_invalid")
+    return True
+
+
+def normalize(path):
+    database = path.expanduser().resolve(strict=True)
+    require(database.is_file(), "database_invalid")
+    sidecars = [database.with_name(database.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    wal, shm, rollback = map(sidecar_exists, sidecars)
+    require(not rollback, "rollback_journal_present")
+    require(wal == shm, "wal_pair_incomplete")
+
+    uri = database.as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as conn:
+        require(conn.execute("PRAGMA main.application_id").fetchone() == (0x53524E31,), "not_a_serein_database")
+        mode = conn.execute("PRAGMA main.journal_mode").fetchone()
+        if mode == ("wal",):
+            checkpoint = conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)").fetchone()
+            require(checkpoint is not None and len(checkpoint) == 3, "checkpoint_result_invalid")
+            busy, log, checkpointed = checkpoint
+            print(f"busy={busy} log={log} checkpointed={checkpointed}", flush=True)
+            require(busy == 0, "checkpoint_busy")
+            require((log, checkpointed) == (0, 0), "checkpoint_incomplete")
+            mode = conn.execute("PRAGMA main.journal_mode=DELETE").fetchone()
+        else:
+            require(not (wal or shm), "unexpected_wal_sidecars")
+        require(mode == ("delete",), "journal_mode_not_delete")
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.rollback()
+
+    require(not any(sidecar_exists(path) for path in sidecars), "sidecars_remain")
+    print("journal_mode=delete")
+
+
+parser = argparse.ArgumentParser(description="Normalize a stopped Serein database to DELETE journal mode")
+parser.add_argument("database", type=Path)
+try:
+    normalize(parser.parse_args().database)
+except sqlite3.Error as exc:
+    raise SystemExit(getattr(exc, "sqlite_errorname", None) or "sqlite_error") from None
+except (OSError, RuntimeError, ValueError):
+    raise SystemExit("database_path_unavailable") from None
+~~~
+
+~~~powershell
+python .\normalize-serein-journal.py "path\to\main.db"
+~~~
+
+`busy` 表示 SQLite 是否遇到阻塞，`log` 是 WAL 帧数，`checkpointed` 是已合并到主库的帧数。`busy` 非零时立即退出，即使另外两个数字相同。成功的 `TRUNCATE` 已把 WAL 截为零，三个数都应为 `0`。只有这一检查通过才尝试切换日志模式。SQLite 必须返回精确的 `delete`。关闭连接后，脚本确认三种配套文件均已消失，避免遗留文件阻止后续恢复。
+
+任何异常均以非零状态退出，输出只包含状态和原因。失败时停止流程，保留 SQLite 留下的配套文件。禁止手工删除配套文件、补空文件或继续恢复。脚本只处理 SQLite 的日志模式，生命周期的游标、防线和回执保留原样。
+
+脚本成功后保持停服。用同一主库的配置和已核验来源的清单，按顺序运行以下三条命令。
+
+~~~powershell
+python -m serein --config "path\to\config.toml" lifecycle-restore status
+python -m serein --config "path\to\config.toml" lifecycle-restore verify "path\to\bundle.json"
+python -m serein --config "path\to\config.toml" lifecycle-restore apply "path\to\bundle.json" --confirm SERVICES_STOPPED
+~~~
+
+`status` 可能显示已就绪，或因待处理记录显示 `cursor_missing`、`cursor_behind_head`。遇到其他阻塞原因时先处理。`verify` 返回 `verified` 后才运行 `apply`。应用结束后确认 `startup.status` 为 `ready` 再启动业务。这套流程只规范化 SQLite 日志，备份介质的完整性证明仍由 C1-B 提供。

@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -344,6 +345,74 @@ def convert_to_delete(settings):
     with closing(sqlite3.connect(settings.database)) as conn:
         assert conn.execute("PRAGMA main.journal_mode=DELETE").fetchone()[0] == "delete"
     assert not any(path.exists() for path in sidecars(settings))
+
+
+def test_documented_wal_to_delete_maintenance(instance, tmp_path):
+    settings, authority = instance
+    doc = (ROOT / "docs/phase-4e-c-lifecycle-restore.md").read_text(encoding="utf-8")
+    snippet = doc.split("~~~python\n", 1)[1].split("\n~~~", 1)[0]
+    tool = tmp_path / "normalize-serein-journal.py"
+    tool.write_text(snippet, encoding="utf-8")
+    command = [sys.executable, "-B", str(tool), str(settings.database)]
+    profile = managed_profile(settings, tmp_path)
+    bundle = authority.publish([authority.record("hide")])
+    # Pin a reader before the commit so a busy checkpoint cannot merge it.
+    # Exit without SQLite close to leave those committed frames for maintenance.
+    holder = """
+import os, sqlite3, subprocess, sys
+path = sys.argv[-1]
+writer = sqlite3.connect(path, timeout=0)
+assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+writer.execute("PRAGMA wal_autocheckpoint=0")
+reader = sqlite3.connect(path, timeout=0)
+reader.execute("BEGIN")
+reader.execute("SELECT name FROM sqlite_master").fetchall()
+writer.execute("CREATE TABLE audit_wal_marker (value INTEGER)")
+writer.execute("INSERT INTO audit_wal_marker VALUES (42)")
+writer.commit()
+result = subprocess.run(sys.argv[1:], capture_output=True, timeout=15)
+assert result.returncode != 0
+assert result.stdout.startswith(b"busy=1 ")
+assert result.stderr.strip() == b"checkpoint_busy"
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-B", "-c", holder, *command], check=True, timeout=30, capture_output=True)
+
+    # The committed row and its table are still in the WAL at conversion time.
+    standalone = tmp_path / "main-image.db"
+    standalone.write_bytes(settings.database.read_bytes())
+    uri = standalone.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as main_only:
+        assert main_only.execute("SELECT 1 FROM sqlite_master WHERE name='audit_wal_marker'").fetchone() is None
+    assert restore.status(settings)["reason"] == "wal_requires_delete_mode"
+    converted = subprocess.run(command, check=True, timeout=15, capture_output=True)
+    assert converted.stdout.splitlines() == [b"busy=0 log=0 checkpointed=0", b"journal_mode=delete"]
+    assert not converted.stderr
+    assert not any(path.exists() for path in (*sidecars(settings), Path(str(settings.database) + "-journal")))
+    assert_no_restore_writes(settings)
+    assert read_rows_from_db(settings, "SELECT value FROM audit_wal_marker") == [(42,)]
+
+    def cli(*args):
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "serein", "--config", str(profile), "lifecycle-restore", *args],
+            cwd=ROOT, env=child_environment(), check=True, timeout=30, capture_output=True,
+        )
+        return json.loads(result.stdout)
+
+    assert cli("status")["reason"] == "cursor_missing"
+    assert cli("verify", str(bundle))["pending"] == 1
+    applied = cli("apply", str(bundle), "--confirm", STOPPED)
+    assert applied["records_applied"] == 1 and applied["startup"]["status"] == "ready"
+    assert cli("status")["status"] == "ready"
+    before = db_snapshot(settings, include_locks=True)
+    with closing(sqlite3.connect(settings.database)) as locked:
+        locked.execute("BEGIN IMMEDIATE")
+        refused = subprocess.run(command, timeout=15, capture_output=True)
+        assert refused.returncode != 0 and refused.stderr.strip() == b"SQLITE_BUSY"
+    repeated = subprocess.run(command, check=True, timeout=15, capture_output=True)
+    assert repeated.stdout.splitlines() == [b"journal_mode=delete"] and not repeated.stderr
+    assert db_snapshot(settings, include_locks=True) == before
+    assert read_rows_from_db(settings, "SELECT value FROM audit_wal_marker") == [(42,)]
 
 
 @pytest.mark.parametrize("mode", ["delete", "clean-wal", "committed-wal"])
@@ -896,6 +965,72 @@ def test_shared_retired_batch_retains_the_other_messages_closure(instance, evide
     assert read_rows_from_db(settings, "SELECT raw_id FROM pipeline_routes") == [(other,)]
     assert read_rows_from_db(settings, "SELECT text FROM raw_events WHERE id=?", (other,)) == [("second original",)]
     assert read_rows_from_db(settings, "SELECT text FROM raw_events WHERE id=?", (target,)) == [(SHORT,)]
+
+
+@pytest.mark.parametrize("raw_present,stable_payload,extra_member,erase", [
+    pytest.param(True, False, "orphan", False, id="live-orphan"),
+    pytest.param(True, True, "orphan", False, id="live-orphan-stable"),
+    pytest.param(False, True, None, True, id="missing-single-orphan"),
+    pytest.param(False, True, "orphan", False, id="missing-two-orphans"),
+    pytest.param(False, True, "separate-batch", False, id="missing-orphans-across-batches"),
+    pytest.param(False, False, None, False, id="missing-with-only-saved-membership"),
+    pytest.param(True, True, "known", False, id="known-other-member"),
+    pytest.param(True, True, None, True, id="exclusive-live-target"),
+])
+def test_restore_requires_exclusive_ownership_of_orphan_provenance(
+    instance, raw_present, stable_payload, extra_member, erase,
+):
+    from serein.source_lifecycle import LifecycleError
+
+    settings, authority = instance
+    archive = raw_archive(settings)
+    target = insert(archive, text=SHORT)["id"] if raw_present else 8675
+    batch, _ = pipeline_data(settings, target, "pipeline:ownership")
+    payload = wire({"messages": [{"source": SOURCE, "source_event_id": EVENT,
+                                  "id": target, "content": DERIVED.decode()}]}).decode()
+    if extra_member == "known":
+        other = insert(archive, "other", source=OTHER, text="unrelated fixture")["id"]
+    else:
+        other = 9999
+    if extra_member == "separate-batch":
+        other_batch, _ = pipeline_data(settings, other, "pipeline:second")
+    with Store(settings.database) as store, store.transaction(immediate=True):
+        conn = store.conn
+        if stable_payload:
+            conn.execute("UPDATE pipeline_batches SET input_json=? WHERE id=?", (payload, batch))
+        if extra_member in {"known", "orphan"}:
+            conn.execute("INSERT INTO pipeline_route_provenance VALUES (?,?,'{}')", (other, batch))
+        if extra_member == "separate-batch":
+            conn.execute("UPDATE pipeline_batches SET input_json=? WHERE id=?", (payload, other_batch))
+        if not raw_present and not stable_payload:
+            conn.execute("INSERT INTO source_lifecycle_pipeline_proofs VALUES (?,?,'batch',?)",
+                         (SOURCE, EVENT, batch))
+        orphan_job_history(conn, batch)
+
+    first = authority.record("hide", event="preceding")
+    assert replay(settings, authority.publish([first]))["records_applied"] == 1
+    rejected_or_erased = authority.record("privacy_delete", previous=first)
+    last = authority.record("hide", event="following", previous=rejected_or_erased)
+    bundle = authority.publish([rejected_or_erased, last])
+    before = db_snapshot(settings, include_locks=True)
+    if erase:
+        assert replay(settings, bundle)["startup"]["status"] == "ready"
+        assert read_rows_from_db(settings, "SELECT applied_seq FROM source_restore_cursor") == [(3,)]
+        for table in ("pipeline_attempts", "pipeline_job_failures", "pipeline_jobs", "pipeline_route_provenance"):
+            assert not read_rows_from_db(settings, f"SELECT 1 FROM {table}")
+        assert read_rows_from_db(settings, "SELECT input_json,result_json FROM pipeline_batches") == [("{}", None)]
+        assert not read_rows_from_db(settings, "SELECT 1 FROM raw_events WHERE id=?", (target,))
+    else:
+        with pytest.raises(RestoreError, match="^pipeline_dependencies_shared$"):
+            replay(settings, bundle)
+        if raw_present:
+            with pytest.raises(LifecycleError, match="^pipeline_dependencies_shared$"):
+                record(replace(settings, source_lifecycle=True), online_request("privacy_delete", target))
+        assert db_snapshot(settings, include_locks=True) == before
+        assert read_rows_from_db(settings, "SELECT applied_seq FROM source_restore_cursor") == [(1,)]
+        assert read_rows_from_db(settings, "SELECT seq FROM source_restore_receipts") == [(1,)]
+        assert read_rows_from_db(settings, "SELECT source_event_id FROM source_restore_guards") == [("preceding",)]
+        assert restore.status(settings)["reason"] == "cursor_behind_head"
 
 
 @pytest.mark.parametrize("location", ["batch", "job"])
