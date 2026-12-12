@@ -1,8 +1,14 @@
 """Deployment settings live outside the shared core; no implicit local lookup."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .restore_manifest import RestoreConfig
 
 
 @dataclass(frozen=True)
@@ -18,13 +24,15 @@ class Settings:
     background: dict = field(default_factory=dict, repr=False)
     mcp_tools: list[str] | None = None
     source_lifecycle: bool = False
+    restore: RestoreConfig | None = field(default=None, repr=False)
+    config_file: Path | None = field(default=None, repr=False, compare=False)
 
 
 def load_settings(path):
     path = Path(path).resolve()
     with path.open("rb") as file:
         raw = tomllib.load(file)
-    unknown = raw.keys() - {"storage", "extensions", "runtime", "source", "embedding", "recall", "reranker", "background", "mcp"}
+    unknown = raw.keys() - {"storage", "extensions", "runtime", "source", "embedding", "recall", "reranker", "background", "mcp", "restore"}
     if unknown:
         raise ValueError(f"Unknown configuration sections: {', '.join(sorted(unknown))}")
     storage = raw.get("storage", {})
@@ -73,6 +81,10 @@ def load_settings(path):
     if mcp.keys()-{'tools'} or ('tools' in mcp and
         (not isinstance(mcp['tools'],list) or any(not isinstance(t,str) for t in mcp['tools']))):
         raise ValueError('mcp.tools must be an explicit list of tool names')
+    restore = None
+    if "restore" in raw:
+        from .restore_manifest import config_from_toml
+        restore = config_from_toml(raw["restore"])
     return Settings(location(storage["database"]), location(storage["index"]) if storage.get("index") else None,
                     extensions, runtime.get("writable", False), source, embedding, recall, reranker, background, mcp.get('tools'),
-                    runtime.get('source_lifecycle', False))
+                    runtime.get('source_lifecycle', False), restore, path)

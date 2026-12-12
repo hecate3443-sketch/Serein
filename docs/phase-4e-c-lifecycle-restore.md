@@ -1,0 +1,105 @@
+# Phase 4E-C C1-A · 签名生命周期恢复
+
+Serein 从独立运维介质读取权威提交点，离线将生命周期记录重放到恢复后的主库。受管恢复默认关闭。C1-A 的启动门只供无索引合成实例验收。正式启用仍需 C1-B 的索引和备份证明以及联合验收。
+
+## Manifest v1
+
+包是恰含 `records` 和 `signed_head` 的 JSON 对象。外置 head 文件只包含同一个 `signed_head` 对象。文件使用 UTF-8，无 BOM，无末尾换行。对象递归按键排序，以紧凑 JSON 编码，Unicode 字符保留原样。解析拒绝重复键、额外字段、缺失字段、浮点数和非有限数字。实现最多接受 4 KiB 的外置 head 和 64 MiB 的包。
+
+| 字段 | 规则 |
+| --- | --- |
+| `manifest_version` | JSON 整数 `1` |
+| `ledger_id`、`epoch`、`operation_id`、`source_event_id`、`key_id` | 大小写敏感的 ASCII 标识。首字符为字母或数字，随后至多 159 个字母、数字或 `._:/@-`。`epoch` 是不透明的分期标识。 |
+| `seq` | 十进制字符串，范围 `0` 至 `9223372036854775807`。仅 `0` 自身可以用零起头，记录从 `1` 起。 |
+| `source` | `v4:` 后接 1 至 77 个 ASCII 字符。首位是字母或数字，其余字符可以是字母、数字或 `._:-`。 |
+| `prev_hash`、`record_hash`、`request_fingerprint` | 64 个小写十六进制字符。请求指纹由权威方固定，作为不透明的 SHA-256 摘要消费。 |
+| `signature` | 64 字节 Ed25519 签名，使用带规范填充的标准 Base64。配置中的公钥同样编码，解码长度为 32 字节。 |
+
+每条记录的固定字段是 `manifest_version`、`ledger_id`、`epoch`、`seq`、`prev_hash`、`action`、`source`、`source_event_id`、`operation_id`、`request_fingerprint`、`record_hash`。`action` 是 `hide`、`supersede` 或 `privacy_delete`。`supersede` 额外要求 `replacement`，其固定字段是 `source` 和 `source_event_id`，且必须指向另一个身份。`privacy_delete` 额外要求 `tombstone_id`，使用 4E-A 的稳定编号，计算为字符串 `tombstone_` 加 SHA-256 小写十六进制。散列输入是 UTF-8 的 `serein-source-lifecycle-v1`、零字节、`tombstone`、零字节及规范 JSON 数组 `[source, source_event_id]`。恢复记录不接受正文、原始本地行号、自由文本、元数据或自带公钥。操作键在同一台账和 epoch 中由 `(source, operation_id)` 唯一确定。
+
+记录散列输入为 ASCII `serein-lifecycle-restore-v1/record`、一个零字节、以及去掉 `record_hash` 后的规范 JSON 字节。第一条记录的 `prev_hash` 是 64 个字符 `0`。之后的记录严格连续，`prev_hash` 指向前一条完整记录的 `record_hash`。
+
+签名 head 的固定字段是 `manifest_version`、`ledger_id`、`epoch`、`seq`、`record_hash`、`key_id`、`signature`。签名消息为 ASCII `serein-lifecycle-restore-v1/head`、一个零字节、以及去掉 `signature` 后的规范 JSON 字节。空台账使用 `seq="0"` 和 64 个字符 `0` 的散列。非空包的最后一条必须匹配外置 head。允许从游标之后开始，或带上逐条匹配本库回执的重叠前缀。空包只在游标已追平或初始化已签名的空台账时有效。
+
+### 固定互操作向量
+
+下面两组向量分别展示单条隐私删除和隐藏、更正、隐私删除的连续链。JSON 字符串解码后的 `canonical` 是记录散列所用的精确 UTF-8 字节，`head_payload` 是 head 签名消息的 JSON 部分。两者都按上文加各自的域分隔符和零字节。向量公开公钥和签名。
+
+~~~json
+[
+  {
+    "name": "single-privacy-delete",
+    "public_key": "BNmZPKXmk7hAzXftjhb7+QccP2TZI48Wgvkz8C40hfk=",
+    "records": [
+      {
+        "canonical": "{\"action\":\"privacy_delete\",\"epoch\":\"epoch-1\",\"ledger_id\":\"golden-ledger\",\"manifest_version\":1,\"operation_id\":\"op-1\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"request_fingerprint\":\"0742e3e88f8b31ff29279fd3e3bf0f2df59e97bd378a197fbedab8f0b2ca59eb\",\"seq\":\"1\",\"source\":\"v4:golden\",\"source_event_id\":\"original\",\"tombstone_id\":\"tombstone_3a5acd1e09ea8975bd1a2d24b11f10079546761274383c6c022e1c80e720b3d0\"}",
+        "hash": "e5c5f00c6962dec14fe8f278db742876c1198c3ddc0cbc085ef97fdea3ab35db"
+      }
+    ],
+    "head_payload": "{\"epoch\":\"epoch-1\",\"key_id\":\"golden-key\",\"ledger_id\":\"golden-ledger\",\"manifest_version\":1,\"record_hash\":\"e5c5f00c6962dec14fe8f278db742876c1198c3ddc0cbc085ef97fdea3ab35db\",\"seq\":\"1\"}",
+    "signature": "qu501w4XCau+hMeIb0zQ2aKTMCA+Y+vRMM5lbyR4AEPfMonVhLHgtOsczqjKzvJJTPvWUpqvKhpNuIYiNfxECg=="
+  },
+  {
+    "name": "hide-supersede-privacy-delete",
+    "public_key": "BNmZPKXmk7hAzXftjhb7+QccP2TZI48Wgvkz8C40hfk=",
+    "records": [
+      {
+        "canonical": "{\"action\":\"hide\",\"epoch\":\"epoch-1\",\"ledger_id\":\"golden-ledger\",\"manifest_version\":1,\"operation_id\":\"op-1\",\"prev_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"request_fingerprint\":\"75d78543bab23702b8a48302002d61297c6053c2120f9f75883876f57650f12f\",\"seq\":\"1\",\"source\":\"v4:golden\",\"source_event_id\":\"original\"}",
+        "hash": "b5eb29bd9efd9db9e179bc0f2412d13d355b5f88196f7d6409b03333b1b3a576"
+      },
+      {
+        "canonical": "{\"action\":\"supersede\",\"epoch\":\"epoch-1\",\"ledger_id\":\"golden-ledger\",\"manifest_version\":1,\"operation_id\":\"op-2\",\"prev_hash\":\"b5eb29bd9efd9db9e179bc0f2412d13d355b5f88196f7d6409b03333b1b3a576\",\"replacement\":{\"source\":\"v4:golden\",\"source_event_id\":\"replacement\"},\"request_fingerprint\":\"510b35086ef63326d5978d6804348f9e6211d80016b79e305987cd3b78dcadcd\",\"seq\":\"2\",\"source\":\"v4:golden\",\"source_event_id\":\"original\"}",
+        "hash": "ca6a9e41cd47ce7879a5cf30896a48df2f183e326dfd7322d96d7a041887ab4b"
+      },
+      {
+        "canonical": "{\"action\":\"privacy_delete\",\"epoch\":\"epoch-1\",\"ledger_id\":\"golden-ledger\",\"manifest_version\":1,\"operation_id\":\"op-3\",\"prev_hash\":\"ca6a9e41cd47ce7879a5cf30896a48df2f183e326dfd7322d96d7a041887ab4b\",\"request_fingerprint\":\"9ea2dedf12ce3ec94c685fa56ad1e4c4294496bf1539b754d5c455665e999b96\",\"seq\":\"3\",\"source\":\"v4:golden\",\"source_event_id\":\"original\",\"tombstone_id\":\"tombstone_3a5acd1e09ea8975bd1a2d24b11f10079546761274383c6c022e1c80e720b3d0\"}",
+        "hash": "2eaa953bd36ba2e0bf8b3eea7c738ff9a58b77d6299a67aec2dd9e54ffb538bc"
+      }
+    ],
+    "head_payload": "{\"epoch\":\"epoch-1\",\"key_id\":\"golden-key\",\"ledger_id\":\"golden-ledger\",\"manifest_version\":1,\"record_hash\":\"2eaa953bd36ba2e0bf8b3eea7c738ff9a58b77d6299a67aec2dd9e54ffb538bc\",\"seq\":\"3\"}",
+    "signature": "KiPQ4wZ8TJ0wsj+eYos2+ixeShF6mp0BW5duVSOPYz0+YshxrAudTskFB9QgN31yUG+GczmgYA9eR7PLtnwBCA=="
+  }
+]
+~~~
+
+## 离线操作
+
+配置使用独立运维介质中的绝对 head 路径，以及明确的身份与公钥。示例的占位值须由运维方填写。
+
+~~~toml
+[restore]
+enabled = true
+lineage = "synthetic-instance-a"
+ledger_id = "synthetic-ledger"
+epoch = "epoch-1"
+signed_head = "/mnt/independent-ops/signed-head.json"
+
+[restore.keys]
+"ops-1" = "<canonical Base64 of the 32-byte Ed25519 public key>"
+~~~
+
+签名证明来源和完整性。最新性由运维介质提供，该介质必须独立于 Serein 和 V4 的备份与恢复流程。旧的合法签名文件不能证明自己仍是最新的。Serein 解析实际路径并拒绝位于主库目录、配置索引树或已知部署 runtime／backups 目录中的 head。配置及其公钥、介质挂载和备份策略由运维方控制。消费端只从外置路径读取 head。
+
+先关闭业务 HTTP、MCP 和相关后台进程，再执行离线维护。v10 的合成恢复库可以先用现有 `serein init <database>` 显式升级。v11 初始化迁移事务中加入表、视图和已存在 raw 表的触发器。后建 raw 表时由 RawEventStore 在同一建表事务安装触发器。受管启动、status、verify 和 apply 都要求 v11，启动拒绝时没有自动迁移。第一份有效的包将本库游标绑定到配置的 lineage、ledger 和 epoch。
+
+~~~text
+serein --config <config.toml> lifecycle-restore status
+serein --config <config.toml> lifecycle-restore dry-run <bundle.json>
+serein --config <config.toml> lifecycle-restore apply <bundle.json> --confirm SERVICES_STOPPED
+~~~
+
+`verify` 等同 `dry-run`，`resume` 等同 `apply`。受管 HTTP 与 MCP 在服务周期持有恢复锁。离线应用还获取现有的流水线、索引和场景任务锁，并在逐记录事务之间继续持有 SQLite 独占锁。旧版服务和绕过受管入口的进程须由运维方关闭。应用会在写入前校验完整链和签名，拒绝不匹配的游标、分叉、操作键冲突和签名 head 以外的记录。
+
+每条记录以 `BEGIN IMMEDIATE` 独立提交。事务保存稳定身份防线、4E-A 的主库变更、无正文回执和下一游标。中途出错时从最后一次提交续跑，已确认的精确重放返回零条写入。回执只保留序号、散列、操作身份、指纹、动作、应用状态、影响计数和时间。
+
+| 动作 | 主库效果 |
+| --- | --- |
+| `hide` | 原话与可追踪下游记录退出普通读取和召回。原话仍可按既有审计语义保留。 |
+| `supersede` | 登记替代身份并隔离旧身份及其可追踪下游记录。替代项按稳定身份记录，可晚于恢复库中的旧原话出现。 |
+| `privacy_delete` | 按稳定身份和本库对应的原话行清理活动主库及可追踪依赖，重建 raw FTS。即使原话行缺失，仍清理可按稳定来源定位的依赖并保存 tombstone。 |
+
+已有更强状态优先，隐私删除之后的隐藏或更正不会恢复原话。清理沿用 4E-A 的来源关系与完整引文检查。已知共享导入原件或外部原话库仍持有目标时，回滚当前记录并报告原因。脱离任何可追踪来源的旧副本、历史备份、外部导出与索引仍有各自的保留边界。
+
+启动门在组装业务服务之前检查 v11、外置签名、lineage、台账和游标，在启动后台任务之前持锁重新检查。配置的索引、休眠索引目录、未识别的数据库同目录文件或尚未验证的派生配置会阻止业务启动。离线重放仍可更新主库，结果和 status 会报告阻塞原因。正式启用需等 C1-B 提供索引与受管备份的恢复验证。
+
+只读命令沿用 SQLite 的正常文件锁。若主库处于 WAL 模式而 WAL 配套文件缺失，SQLite 可能为读操作新建文件。C1-A 在这种情况下返回 `wal_read_only_unavailable`。合成验收使用 Serein 默认的 DELETE 日志模式。

@@ -22,6 +22,9 @@ def prepare_sqlite_temp(database: Path):
 
 
 def initialize(settings):
+    if settings.restore is not None:
+        from .restore import require_ready
+        require_ready(settings)
     from .core.store import SCHEMA_VERSION, Store
     from .compat.events import Events
     from .compat.diaries import Diaries

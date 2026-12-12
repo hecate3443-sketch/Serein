@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from ..core.source_state import ensure_tombstone_trigger, raw_lifecycle
+from ..core.source_state import ensure_tombstone_trigger, raw_ingest_block
 from ..core.store import Store, encode
 from .companion import source_config, database_path
 
@@ -50,8 +50,10 @@ def import_originals(database, source):
         has_fts=store.conn.execute("SELECT 1 FROM sqlite_master WHERE name='raw_events_fts'").fetchone()
         for row in read_rows(source['path']):
             sha.update(encode(row).encode('utf-8'));count+=1
-            if raw_lifecycle(store.conn, row['source'], row['source_event_id']) == 'tombstoned':
-                held.append({'old_id': row['id'], 'reason': 'source_tombstoned'})
+            blocked = raw_ingest_block(store.conn, row['source'], row['source_event_id'])
+            if blocked:
+                held.append({'old_id': row['id'], 'reason': 'source_tombstoned' if blocked == 'tombstoned'
+                             else 'source_restore_guarded'})
                 continue
             matches=store.conn.execute("SELECT * FROM raw_events WHERE source=? AND (event_hash=? OR (source_event_id!='' AND source_event_id=?))",
                 (row['source'],row['event_hash'],row['source_event_id'])).fetchall()

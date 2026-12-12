@@ -39,6 +39,10 @@ def _identifier(value, pattern=IDENTIFIER):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def tombstone_id(source, source_event_id):
+    return "tombstone_" + digest(DOMAIN + "\0tombstone\0" + encode([source, source_event_id]))
+
+
 def _raw_id(value):
     return type(value) is int and 0 < value < 2**63
 
@@ -199,8 +203,7 @@ def record(settings, request):
                 dependencies.discover()
                 affected = dependencies.documents | dependencies.works
                 timestamp = now()
-                tombstone = ("tombstone_" + digest(DOMAIN + "\0tombstone\0"
-                             + encode([identity["source"], identity["source_event_id"]])) if erase else None)
+                tombstone = tombstone_id(identity["source"], identity["source_event_id"]) if erase else None
                 _change_state(conn, identity, replacement, ACTIONS[action], tombstone, timestamp)
                 conn.executemany(
                     "INSERT OR IGNORE INTO source_lifecycle_documents VALUES (?,?)",

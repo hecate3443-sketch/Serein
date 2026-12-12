@@ -184,6 +184,9 @@ class Services:
 
 class Application:
     def __init__(self, settings: Settings, *, extension_factories=None):
+        if settings.restore is not None:
+            from .restore import require_ready
+            require_ready(settings)
         self.settings = settings
         self.services = Services(settings)
         self.contributions = Contributions(tools={

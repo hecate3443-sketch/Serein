@@ -40,6 +40,17 @@ class ArcSearch(BaseModel):
 
 
 def create_app(settings, *, token: str, live: bool=False, token_file: Path | None=None):
+    if settings.restore is None:
+        return _create_app(settings, token=token, live=live, token_file=token_file)
+
+    from ..restore import business_session
+    # The existing route factories can initialize OAuth and raw storage.
+    # Exclude maintenance during assembly as well as during ASGI lifespan.
+    with business_session(settings):
+        return _create_app(settings, token=token, live=live, token_file=token_file)
+
+
+def _create_app(settings, *, token, live, token_file):
     if settings.writable and not live:
         raise ValueError('The HTTP rehearsal requires runtime.writable=false')
     if live and not settings.writable:
@@ -59,9 +70,23 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         from ..lifecycle import lifespan as application_lifespan
         async with application_lifespan(application):
             async with mcp_server.session_manager.run():
-                yield
+                if settings.restore is None:
+                    yield
+                    return
+                _app.state.restore_admitted = True
+                try:
+                    yield
+                finally:
+                    _app.state.restore_admitted = False
 
     app = FastAPI(title='Serein', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    if settings.restore is not None:
+        @app.middleware("http")
+        async def require_restore_lifespan(request, call_next):
+            if not getattr(request.app.state, "restore_admitted", False):
+                return JSONResponse({"detail": "restore_startup_required"}, status_code=503)
+            return await call_next(request)
+
     active_token = token
     token_lock = Lock()
 

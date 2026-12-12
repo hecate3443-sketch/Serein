@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 from dataclasses import replace
+from contextlib import nullcontext
 
 from serein.config import Settings, load_settings
 
@@ -15,6 +16,13 @@ def main():
     recovery.add_argument('--recovery-token', required=True)
     recovery.add_argument('--confirm', choices=['RESUME_INDEX_EMBEDDING'], required=True)
     sub.add_parser('setup', help='Initialize an empty standalone deployment from explicit --config')
+    restore = sub.add_parser('lifecycle-restore', help='Inspect or replay a signed lifecycle restore bundle offline')
+    restore_commands = restore.add_subparsers(dest='restore_command', required=True)
+    restore_commands.add_parser('status')
+    restore_commands.add_parser('verify', aliases=['dry-run']).add_argument('bundle', type=Path)
+    restore_apply = restore_commands.add_parser('apply', aliases=['resume'])
+    restore_apply.add_argument('bundle', type=Path)
+    restore_apply.add_argument('--confirm', required=True, choices=['SERVICES_STOPPED'])
     semantic = sub.add_parser('prepare-routes', help='Configure the index profile and embed authored route examples')
     semantic.add_argument('--profile',type=Path,required=True)
     semantic.add_argument('--examples',type=Path,required=True)
@@ -111,8 +119,14 @@ def main():
     sub.add_parser('rebuild-entities', help='Recheck entity vocabulary against current bound original snapshots')
     args = parser.parse_args()
     configured_commands = {"index-status", "resume-index", "import-chat", "prepare-routes", "setup", "read", "materials", "search", "capabilities", "mcp", "mcp-live", "http", "vector-coverage", "fill-vectors", 'prepare-passages','passage-coverage','fill-passages','rebuild-entities'}
+    if args.command == 'lifecycle-restore':
+        if not args.config:
+            parser.error("lifecycle-restore requires --config")
+        _restore_command(args, parser)
+        return
     if args.config and args.command not in configured_commands:
         parser.error("--config is for read/materials/search/capabilities; imports and writes require explicit paths")
+    settings = None
     if args.command in configured_commands:
         if args.config:
             settings = load_settings(args.config)
@@ -124,6 +138,34 @@ def main():
             if not getattr(args, "database", None):
                 parser.error("Provide a database path or --config")
             settings = Settings(args.database, getattr(args, "index", None))
+    session = nullcontext()
+    if settings and settings.restore is not None and args.command not in ("http", "mcp", "mcp-live"):
+        from serein.restore import business_session
+        session = business_session(settings)
+    with session:
+        _run_command(args, settings)
+
+
+def _restore_command(args, parser):
+    from serein import restore
+    try:
+        settings = load_settings(args.config)
+    except (OSError, ValueError, TypeError, KeyError):
+        parser.exit(1, '{"status":"refused","reason":"restore_config_invalid"}\n')
+    try:
+        if args.restore_command == "status":
+            result = restore.status(settings)
+        elif args.restore_command in ("verify", "dry-run"):
+            result = restore.verify(settings, args.bundle)
+        else:
+            result = restore.apply(settings, args.bundle, confirmation=args.confirm)
+    except restore.RestoreError as exc:
+        parser.exit(1, json.dumps({"status": "refused", "reason": str(exc)}) + "\n")
+    print(json.dumps(result))
+
+
+def _run_command(args, settings):
+    if settings is not None:
         if args.command in ('index-status', 'resume-index'):
             from .recall.index_safety import index_status, resume_index
             if args.command == 'resume-index' and not settings.writable:
@@ -159,7 +201,7 @@ def main():
             return
         if args.command == "http":
             import os
-            if args.live and settings.writable:
+            if args.live and settings.writable and settings.restore is None:
                 from .bootstrap import prepare_sqlite_temp
                 prepare_sqlite_temp(settings.database)
             import uvicorn

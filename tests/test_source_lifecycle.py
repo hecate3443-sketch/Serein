@@ -55,7 +55,7 @@ class SourceLifecycleTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.settings = Settings(self.root / "main.db", self.root / "search.db",
                                  writable=True, source_lifecycle=True)
-        self.assertEqual(initialize(self.settings)["schema"], 10)
+        self.assertEqual(initialize(self.settings)["schema"], 11)
         self.archive = raw_archive(self.settings)
         self.target = self.ingest("original", CANARY, metadata={"copy": f"{DERIVED} raw metadata"})
         self.replacement = self.ingest("replacement", "The replacement stays available.")
@@ -418,10 +418,10 @@ class SourceLifecycleTests(unittest.TestCase):
         with Store(database, read_only=True) as store:
             self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 9)
         with Store(database) as store:
-            self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 11)
             self.assertEqual(store.conn.execute("SELECT text FROM lifecycle_active_raw_events").fetchone()[0], UNAFFECTED)
         with Store(database, read_only=True) as store:
-            self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 11)
 
     def test_ordinary_scene_restore_and_event_replacement(self):
         scenes = Scenes(self.settings.database)
@@ -552,7 +552,7 @@ class SourceLifecycleTests(unittest.TestCase):
                                 "role": "user", "text": UNAFFECTED}])
 
         with Store(v9_db) as store:
-            self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 11)
             self.assertIsNotNone(store.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='raw_block_tombstone'"
             ).fetchone())

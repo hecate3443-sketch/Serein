@@ -5,6 +5,18 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(application):
+    if application.settings.restore is None:
+        async with _running_jobs(application):
+            yield
+        return
+    from .restore import business_session
+    with business_session(application.settings):
+        async with _running_jobs(application):
+            yield
+
+
+@asynccontextmanager
+async def _running_jobs(application):
     tasks=[]
     try:
         tasks=[asyncio.create_task(factory(),name=name)

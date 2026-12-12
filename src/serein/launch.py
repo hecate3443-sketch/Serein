@@ -11,9 +11,10 @@ def main():
     if not os.environ.get('SEREIN_HTTP_TOKEN'):raise ValueError('API token is required')
     if '--config' in sys.argv:
         settings=load_settings(sys.argv[sys.argv.index('--config')+1])
-        if settings.writable:
-            prepare_sqlite_temp(settings.database)
-        initialize(settings)
+        if settings.restore is None:
+            if settings.writable:
+                prepare_sqlite_temp(settings.database)
+            initialize(settings)
     from .cli import main as cli
     cli()
 
