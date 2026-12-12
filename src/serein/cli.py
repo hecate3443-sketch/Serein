@@ -139,7 +139,7 @@ def main():
                 parser.error("Provide a database path or --config")
             settings = Settings(args.database, getattr(args, "index", None))
     session = nullcontext()
-    if settings and settings.restore is not None and args.command not in ("http", "mcp", "mcp-live"):
+    if settings and settings.restore is not None and args.command != "http":
         from serein.restore import business_session
         session = business_session(settings)
     with session:

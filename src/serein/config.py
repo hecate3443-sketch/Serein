@@ -26,10 +26,12 @@ class Settings:
     source_lifecycle: bool = False
     restore: RestoreConfig | None = field(default=None, repr=False)
     config_file: Path | None = field(default=None, repr=False, compare=False)
+    restore_roots: tuple[Path, ...] = field(default=(), repr=False, compare=False)
 
 
 def load_settings(path):
-    path = Path(path).resolve()
+    configured_path = Path(path).absolute()
+    path = configured_path.resolve()
     with path.open("rb") as file:
         raw = tomllib.load(file)
     unknown = raw.keys() - {"storage", "extensions", "runtime", "source", "embedding", "recall", "reranker", "background", "mcp", "restore"}
@@ -39,9 +41,12 @@ def load_settings(path):
     if "database" not in storage or storage.keys() - {"database", "index"}:
         raise ValueError("storage requires database and optionally index")
 
+    declared_roots = []
+
     def location(value):
-        target = Path(value)
-        return (path.parent / target).resolve() if not target.is_absolute() else target.resolve()
+        target = path.parent / Path(value)
+        declared_roots.append(target.parent)
+        return target.resolve()
 
     extensions = raw.get("extensions", {})
     for name, options in extensions.items():
@@ -87,4 +92,5 @@ def load_settings(path):
         restore = config_from_toml(raw["restore"])
     return Settings(location(storage["database"]), location(storage["index"]) if storage.get("index") else None,
                     extensions, runtime.get("writable", False), source, embedding, recall, reranker, background, mcp.get('tools'),
-                    runtime.get('source_lifecycle', False), restore, path)
+                    runtime.get('source_lifecycle', False), restore, configured_path,
+                    tuple(declared_roots) if restore is not None else ())

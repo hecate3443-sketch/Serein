@@ -53,6 +53,16 @@ CREATE TABLE source_restore_documents (
 
 CREATE INDEX source_restore_documents_by_source ON source_restore_documents(source, source_event_id);
 
+-- Retiring a route must preserve enough identity to erase its producer later.
+CREATE TABLE source_lifecycle_pipeline_proofs (
+    source TEXT NOT NULL,
+    source_event_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('complete', 'batch', 'job')),
+    dependency_id TEXT NOT NULL,
+    PRIMARY KEY (source, source_event_id, kind, dependency_id),
+    CHECK ((kind = 'complete') = (dependency_id = ''))
+) WITHOUT ROWID;
+
 DROP VIEW lifecycle_active_raw_events;
 CREATE VIEW lifecycle_active_raw_events AS
 SELECT r.* FROM raw_events r

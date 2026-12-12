@@ -3,9 +3,11 @@
 import base64
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 import stat
+import sys
 
 from .core.store import digest, encode
 from .source_lifecycle import ACTIONS, IDENTIFIER, V4_SOURCE, tombstone_id
@@ -16,6 +18,11 @@ GENESIS = "0" * 64
 RECORD_DOMAIN = b"serein-lifecycle-restore-v1/record\0"
 HEAD_DOMAIN = b"serein-lifecycle-restore-v1/head\0"
 MAX_SEQ = 2**63 - 1
+MAX_RECORDS = 4096
+MAX_RECORD_BYTES = 1536
+MAX_HEAD_BYTES = 4096
+MAX_BUNDLE_BYTES = MAX_RECORDS * (MAX_RECORD_BYTES + 1) + MAX_HEAD_BYTES + 32
+CONFIG_FIELDS = {"enabled", "ledger_id", "epoch", "lineage", "signed_head", "keys"}
 HEX = re.compile(r"[0-9a-f]{64}")
 SEQ = re.compile(r"0|[1-9][0-9]{0,18}")
 SCOPE = {"manifest_version", "ledger_id", "epoch", "seq"}
@@ -56,20 +63,20 @@ def _base64(value, length, reason):
 
 
 def config_from_toml(raw):
-    if not isinstance(raw, dict) or type(raw.get("enabled", False)) is not bool:
+    if (not isinstance(raw, dict) or type(raw.get("enabled")) is not bool
+            or raw.keys() - CONFIG_FIELDS or (raw["enabled"] and raw.keys() != CONFIG_FIELDS)):
         raise RestoreError("restore_config_invalid")
-    if not raw.get("enabled"):
+    if (any(key in raw and not _matches(IDENTIFIER, raw[key]) for key in ("ledger_id", "epoch", "lineage"))
+            or ("signed_head" in raw and (not isinstance(raw["signed_head"], str)
+                or not Path(raw["signed_head"]).is_absolute()))):
+        raise RestoreError("restore_config_invalid")
+    keys = raw.get("keys", {})
+    if "keys" in raw and (not isinstance(keys, dict) or not keys or not all(_matches(IDENTIFIER, k) for k in keys)):
+        raise RestoreError("restore_config_invalid")
+    public_keys = {key: _base64(value, 32, "restore_config_invalid") for key, value in keys.items()}
+    if not raw["enabled"]:
         return None
-    if (raw.keys() != {"enabled", "ledger_id", "epoch", "lineage", "signed_head", "keys"}
-            or not all(_matches(IDENTIFIER, raw[k]) for k in ("ledger_id", "epoch", "lineage"))
-            or not isinstance(raw["keys"], dict) or not raw["keys"]
-            or not all(_matches(IDENTIFIER, k) for k in raw["keys"])
-            or not isinstance(raw["signed_head"], str) or not Path(raw["signed_head"]).is_absolute()):
-        raise RestoreError("restore_config_invalid")
-    return RestoreConfig(
-        raw["ledger_id"], raw["epoch"], raw["lineage"], Path(raw["signed_head"]),
-        {key: _base64(value, 32, "restore_config_invalid") for key, value in raw["keys"].items()},
-    )
+    return RestoreConfig(raw["ledger_id"], raw["epoch"], raw["lineage"], Path(raw["signed_head"]), public_keys)
 
 
 def _unique_object(pairs):
@@ -85,16 +92,18 @@ def _reject_number(_):
     raise ValueError
 
 
-def _read(path, limit, reason):
-    try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise OSError
-        with path.open("rb") as file:
-            data = file.read(limit + 1)
-    except (OSError, ValueError):
-        raise RestoreError(reason + "_unreadable") from None
+def _open_descriptor(path):
+    return os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+
+
+def _bounded_bytes(file, limit, reason):
+    data = file.read(limit + 1)
     if len(data) > limit:
         raise RestoreError(reason + "_too_large")
+    return data
+
+
+def _canonical_json(data, reason):
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object,
                            parse_float=_reject_number, parse_constant=_reject_number)
@@ -129,37 +138,108 @@ def _head_payload(head, config):
 
 def _managed_roots(settings):
     database = Path(settings.database)
-    roots = {database.absolute().parent, database.resolve().parent}
-    deployments = {parent.parent for parent in roots}
+    database_roots = {database.absolute().parent, database.resolve().parent}
+    roots = database_roots | set(settings.restore_roots)
+    deployments = {parent.parent for parent in database_roots}
     if settings.config_file is not None:
-        deployments.update((settings.config_file.parent, settings.config_file.parent / "deploy"))
+        config = settings.config_file
+        directories = {config.absolute().parent, config.resolve().parent}
+        roots.update(directories)
+        deployments.update(directories | {parent / "deploy" for parent in directories})
     for deploy in deployments:
-        # The native deployment archive includes these siblings as well as runtime.
         roots.update(deploy / name for name in (
-            "runtime", "backups", "secrets", "config.toml", ".env", "installation.json"))
-    for path in (settings.index, settings.source.get("database"), settings.recall.get("germany_policy_file")):
+            "runtime", "backups", "logs", "log", "secrets", "config.toml", ".env", "installation.json"))
+    for path in (settings.index, settings.source.get("database"), settings.recall.get("routing_file"),
+                 settings.recall.get("germany_policy_file"), settings.background.get("germany_config_file")):
         if path:
-            roots.add(Path(path).parent)
+            roots.update((Path(path).absolute().parent, Path(path).resolve().parent))
     return roots
+
+
+def _ordinary_path(path):
+    if not path.is_absolute():
+        return False
+    if os.name != "nt":
+        return True
+    # Only local DOS drives can name the authority on Windows. The extended
+    # DOS prefix returned by Windows itself is stripped in _opened_path.
+    return (re.fullmatch(r"[A-Za-z]:", path.drive) is not None
+            and not any(":" in part or Path(part).is_reserved() for part in path.parts[1:]))
+
+
+def _opened_path(descriptor):
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        final_name = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+        final_name.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+        final_name.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = final_name(msvcrt.get_osfhandle(descriptor), buffer, len(buffer), 0)
+        if not 0 < size < len(buffer):
+            raise OSError(ctypes.get_last_error(), "opened file path unavailable")
+        return Path(buffer.value.removeprefix("\\\\?\\"))
+    if sys.platform.startswith("linux"):
+        return Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+    import fcntl
+    if hasattr(fcntl, "F_GETPATH"):
+        return Path(os.fsdecode(fcntl.fcntl(descriptor, fcntl.F_GETPATH, bytes(1024)).split(b"\\0", 1)[0]))
+    raise OSError("opened file path unavailable")
+
+
+def _check_head_handle(file, original, settings):
+    info = os.fstat(file.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise RestoreError("head_path_not_external")
+    actual = _opened_path(file.fileno())
+    if not _ordinary_path(actual):
+        raise RestoreError("head_path_not_external")
+    if not os.path.samestat(info, actual.stat()) or not os.path.samestat(info, original.stat()):
+        raise RestoreError("head_path_changed")
+
+    # Directory IDs also match aliases that use another drive letter, a short
+    # NTFS name or a junction. Compare both the apparent and opened locations.
+    managed = _managed_roots(settings)
+    physical = {root.resolve() for root in managed}
+    if any(original.is_relative_to(root) for root in managed) or any(actual.is_relative_to(root) for root in physical):
+        raise RestoreError("head_path_not_external")
+    ancestors = {(parent_info.st_dev, parent_info.st_ino)
+                 for parent_info in (parent.stat() for parent in actual.parents)}
+    for root in physical:
+        try:
+            info = root.stat()
+        except FileNotFoundError:
+            continue
+        if (info.st_dev, info.st_ino) in ancestors:
+            raise RestoreError("head_path_not_external")
+    return actual
+
+
+def _head_bytes(settings):
+    path = settings.restore.signed_head
+    if not _ordinary_path(path):
+        raise RestoreError("head_path_not_external")
+    try:
+        with os.fdopen(_open_descriptor(path), "rb") as file:
+            actual = _check_head_handle(file, path, settings)
+            before = os.fstat(file.fileno())
+            data = _bounded_bytes(file, MAX_HEAD_BYTES, "head")
+            after = os.fstat(file.fileno())
+            if (_check_head_handle(file, path, settings) != actual
+                    or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+                raise RestoreError("head_path_changed")
+    except FileNotFoundError:
+        raise RestoreError("head_missing") from None
+    except (OSError, RuntimeError):
+        raise RestoreError("head_path_unavailable") from None
+    return data
 
 
 def read_head(settings):
     config = settings.restore
-    try:
-        original = config.signed_head
-        path = original.resolve(strict=True)
-        roots = _managed_roots(settings)
-        inside = any(original.absolute().is_relative_to(root.absolute())
-                     or path.is_relative_to(root.resolve()) for root in roots)
-        if not original.is_absolute() or inside or path.stat().st_nlink > 1:
-            raise RestoreError("head_path_not_external")
-    except FileNotFoundError:
-        raise RestoreError("head_missing") from None
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        if isinstance(exc, RestoreError):
-            raise
-        raise RestoreError("head_path_unavailable") from None
-    head = _read(path, 4096, "head")
+    head = _canonical_json(_head_bytes(settings), "head")
     payload, signature = _head_payload(head, config)
     public_key = config.keys.get(head["key_id"])
     if public_key is None:
@@ -208,27 +288,52 @@ def _record(record, config):
 
 
 def read_bundle(path, config, head):
-    bundle = _read(Path(path), 64 * 1024 * 1024, "bundle")
-    if not isinstance(bundle, dict) or bundle.keys() != {"records", "signed_head"}:
-        raise RestoreError("bundle_invalid")
-    if _head_payload(bundle["signed_head"], config) != _head_payload(head, config):
+    try:
+        with os.fdopen(_open_descriptor(Path(path)), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError
+            if info.st_size > MAX_BUNDLE_BYTES:
+                raise RestoreError("bundle_too_large")
+            data = _bounded_bytes(file, MAX_BUNDLE_BYTES, "bundle")
+    except OSError:
+        raise RestoreError("bundle_unreadable") from None
+
+    prefix = b'{"records":['
+    suffix = b'],"signed_head":' + encode(head).encode("utf-8") + b"}"
+    if not data.startswith(prefix) or not data.endswith(b"}"):
+        raise RestoreError("bundle_invalid_json")
+    if not data.endswith(suffix):
         raise RestoreError("bundle_head_mismatch")
-    records = bundle["records"]
-    if not isinstance(records, list):
-        raise RestoreError("bundle_invalid")
+    start, stop = len(prefix), len(data) - len(suffix)
+    if start > stop:
+        raise RestoreError("bundle_invalid_json")
+    # V1 has no arrays or free strings in a record. Only the boundary between
+    # two top-level record objects can contain this delimiter in canonical v1.
+    delimiter = b'},{"'
+    if data.count(delimiter, start, stop) >= MAX_RECORDS:
+        raise RestoreError("bundle_too_many_records")
+    records = []
     operations = set()
-    for i, record in enumerate(records):
+    while start < stop:
+        split = data.find(delimiter, start, min(stop, start + MAX_RECORD_BYTES + len(delimiter)))
+        end = stop if split == -1 else split + 1
+        if end - start > MAX_RECORD_BYTES:
+            raise RestoreError("bundle_record_too_large")
+        record = _canonical_json(data[start:end], "bundle")
         _record(record, config)
         key = (record["source"], record["operation_id"])
         if key in operations:
             raise RestoreError("operation_conflict")
         operations.add(key)
-        if i:
-            previous = records[i - 1]
+        if records:
+            previous = records[-1]
             if int(record["seq"]) != int(previous["seq"]) + 1 or record["prev_hash"] != previous["record_hash"]:
                 raise RestoreError("record_chain_mismatch")
         elif (record["seq"] == "1") != (record["prev_hash"] == GENESIS):
             raise RestoreError("record_chain_mismatch")
+        records.append(record)
+        start = end + 1
     if records and (records[-1]["seq"], records[-1]["record_hash"]) != (head["seq"], head["record_hash"]):
         raise RestoreError("bundle_head_mismatch")
     return records

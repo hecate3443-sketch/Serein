@@ -10,7 +10,7 @@ async def lifespan(application):
             yield
         return
     from .restore import business_session
-    with business_session(application.settings):
+    with business_session(application.settings, reuse=True):
         async with _running_jobs(application):
             yield
 

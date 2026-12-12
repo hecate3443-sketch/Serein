@@ -14,6 +14,22 @@ END;
 """.strip()
 
 
+TOMBSTONE_UPDATE_TRIGGER_SQL = """
+CREATE TRIGGER IF NOT EXISTS raw_block_tombstone_update BEFORE UPDATE ON raw_events
+WHEN EXISTS (
+    SELECT 1 FROM source_lifecycle_sources s WHERE s.lifecycle='tombstoned'
+    AND ((s.source, s.source_event_id) = (NEW.source, NEW.source_event_id)
+         OR (s.source, s.source_event_id) = (OLD.source, OLD.source_event_id))
+) BEGIN
+    SELECT RAISE(ABORT, 'source_tombstoned');
+END;
+""".strip()
+
+RAW_LIFECYCLE_TRIGGERS = {
+    "raw_block_tombstone": TOMBSTONE_TRIGGER_SQL,
+    "raw_block_tombstone_update": TOMBSTONE_UPDATE_TRIGGER_SQL,
+}
+
 RESTORE_GUARD_TRIGGERS = {
     "raw_block_restored_insert": """
 CREATE TRIGGER IF NOT EXISTS raw_block_restored_insert BEFORE INSERT ON raw_events
@@ -53,7 +69,8 @@ def source_state_available(conn):
 def ensure_tombstone_trigger(conn):
     if (source_state_available(conn)
             and conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='raw_events'").fetchone()):
-        conn.execute(TOMBSTONE_TRIGGER_SQL)
+        for sql in RAW_LIFECYCLE_TRIGGERS.values():
+            conn.execute(sql)
         if restore_state_available(conn):
             for sql in RESTORE_GUARD_TRIGGERS.values():
                 conn.execute(sql)

@@ -8,7 +8,7 @@ import sqlite3
 from .core.source_state import ensure_tombstone_trigger, raw_lifecycle
 from .core.store import Store, digest, encode, now
 from .extensions.pipeline_config import pipeline_lock
-from .source_dependencies import Dependencies
+from .source_dependencies import Dependencies, DependenciesUnproven, unproven_legacy_pipeline
 
 
 DOMAIN = "serein-source-lifecycle-v1"
@@ -84,7 +84,7 @@ def _raw_row(conn, identity):
                         (identity["source"], identity["source_event_id"], identity["raw_id"])).fetchone()
 
 
-def _receipt(conn, key, fingerprint):
+def _receipt(conn, key, fingerprint, *, privacy_identity=None):
     existing = conn.execute(
         "SELECT request_sha256,receipt_json FROM source_lifecycle_operations WHERE operation_key=?", (key,)
     ).fetchone()
@@ -92,6 +92,13 @@ def _receipt(conn, key, fingerprint):
         return None
     if existing["request_sha256"] != fingerprint:
         raise LifecycleError(409, "operation_conflict")
+    if (privacy_identity is not None and not conn.execute(
+            "SELECT 1 FROM source_lifecycle_pipeline_proofs WHERE source=? AND source_event_id=? AND kind='complete'",
+            privacy_identity,
+    ).fetchone() and unproven_legacy_pipeline(conn)):
+        # Older versions could acknowledge a deletion after losing its lineage.
+        # A retry cannot turn that historical receipt into proof of erasure.
+        raise LifecycleError(503, "pipeline_dependencies_unproven")
     return existing["receipt_json"]
 
 
@@ -131,9 +138,12 @@ def _precheck_privacy_delete(store, settings, identity):
     try:
         dependencies = Dependencies(conn, raw)
         dependencies.discover()
+        dependencies.require_pipeline_proof()
         dependencies.check_retained_containers()
         from .recall.source_cleanup import _paths
         _paths(store, settings)
+    except DependenciesUnproven:
+        raise LifecycleError(503, "pipeline_dependencies_unproven") from None
     except (OSError, sqlite3.Error, ValueError):
         raise LifecycleError(503, "cleanup_unavailable") from None
 
@@ -165,10 +175,11 @@ def record(settings, request):
     operation_key = digest(DOMAIN + "\0operation\0" + encode([request["source"], request["operation_id"]]))
     fingerprint = digest(DOMAIN + "\0request\0" + encode(request))
     erase = action == "privacy_delete"
+    privacy_identity = (identity["source"], identity["source_event_id"]) if erase else None
 
     with Store(settings.database) as store, ExitStack() as locks:
         conn = store.conn
-        cached = _receipt(conn, operation_key, fingerprint)
+        cached = _receipt(conn, operation_key, fingerprint, privacy_identity=privacy_identity)
         if cached is not None:
             return cached, True
         previous_journal_mode = None
@@ -178,7 +189,7 @@ def record(settings, request):
 
         try:
             with store.transaction(immediate=True):
-                cached = _receipt(conn, operation_key, fingerprint)
+                cached = _receipt(conn, operation_key, fingerprint, privacy_identity=privacy_identity)
                 if cached is not None:
                     return cached, True
                 raw = _raw_row(conn, identity)
@@ -201,6 +212,10 @@ def record(settings, request):
                     ensure_tombstone_trigger(conn)
                 dependencies = Dependencies(conn, raw)
                 dependencies.discover()
+                try:
+                    dependencies.persist_pipeline_proof()
+                except DependenciesUnproven:
+                    raise LifecycleError(503, "pipeline_dependencies_unproven") from None
                 affected = dependencies.documents | dependencies.works
                 timestamp = now()
                 tombstone = tombstone_id(identity["source"], identity["source_event_id"]) if erase else None

@@ -455,8 +455,10 @@ def v4_projection(source):
 @pytest.mark.parametrize("action,state", [("hide", "held"), ("supersede", "held"), ("privacy_delete", "tombstoned")])
 def test_all_raw_ingest_paths_respect_stable_guard(instance, tmp_path, action, state):
     settings, authority = instance
-    replay(settings, authority.publish([authority.record(action)]))
     archive = raw_archive(settings)
+    if action == "supersede":
+        insert(archive, "replacement", source=OTHER, text="Available synthetic replacement")
+    replay(settings, authority.publish([authority.record(action)]))
     assert insert(archive)["status"] == state
     payload = v4_projection(SOURCE)
     strict = strict_ingest(archive, payload, [f"serein:raw_ingest:{SOURCE}:{EVENT}"])
@@ -480,7 +482,10 @@ def test_all_raw_ingest_paths_respect_stable_guard(instance, tmp_path, action, s
                          "VALUES (?,?,'bad','user',?,'time','time')", (SOURCE, EVENT, CANARY))
         with pytest.raises(sqlite3.IntegrityError, match="source_restore_guarded"):
             conn.execute("UPDATE raw_events SET source=? WHERE source=?", (SOURCE, OTHER))
-    assert read_rows_from_db(settings, "SELECT source,source_event_id FROM raw_events") == [(OTHER, EVENT)]
+    assert read_rows_from_db(settings, "SELECT source,source_event_id FROM raw_events WHERE source_event_id=?",
+                             (EVENT,)) == [(OTHER, EVENT)]
+    if action == "supersede":
+        assert read_rows_from_db(settings, "SELECT source FROM lifecycle_active_raw_events WHERE source_event_id='replacement'") == [(OTHER,)]
 
 
 def test_startup_covers_lineage_scope_index_and_schema_integrity(instance):
@@ -560,7 +565,8 @@ def test_cli_replay_dry_run_and_status_are_sanitized(instance, tmp_path, monkeyp
 
     settings, authority = instance
     insert(raw_archive(settings))
-    path = tmp_path / "config.toml"
+    path = tmp_path / "configuration" / "config.toml"
+    path.parent.mkdir()
     config = settings.restore
     path.write_text(f"""
 [storage]
@@ -656,7 +662,7 @@ def test_read_only_check_never_creates_wal_sidecars(instance):
         assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
     before = {p.name for p in settings.database.parent.iterdir()}
     assert "main.db-wal" not in before
-    assert restore.status(settings)["reason"] == "wal_read_only_unavailable"
-    with pytest.raises(RestoreError, match="wal_read_only_unavailable"):
-        restore.verify(settings, path)
+    assert restore.status(settings)["status"] == "ready"
+    assert restore.verify(settings, path)["pending"] == 0
+    assert replay(settings, path)["startup"]["status"] == "ready"
     assert {p.name for p in settings.database.parent.iterdir()} == before
