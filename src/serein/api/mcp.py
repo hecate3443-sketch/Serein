@@ -52,6 +52,15 @@ class Draft(InputModel):
 
 
 def create_server(app: Application, *, private=False, http=False):
+    if app.settings.restore is None:
+        return _create_server(app, private=private, http=http)
+    from ..restore import business_session
+    with business_session(app.settings, reuse=True):
+        app.refresh_optional()
+        return _create_server(app, private=private, http=http)
+
+
+def _create_server(app, *, private, http):
     from contextlib import asynccontextmanager
     from ..lifecycle import lifespan
     @asynccontextmanager

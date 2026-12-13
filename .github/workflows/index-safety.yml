@@ -48,3 +48,176 @@ jobs:
       - run: npm run test:scene-restore-dom
         working-directory: web
       - run: python scripts/release.py /tmp/serein-public.zip
+
+  lifecycle-restore-validation:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: ubuntu-latest
+            python-version: '3.12'
+          - os: ubuntu-latest
+            python-version: '3.13'
+          - os: windows-latest
+            python-version: '3.12'
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install and verify constrained runtime
+        run: |
+          python -m pip install -c constraints-runtime.txt -e ".[test,http,background]"
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import version
+
+          expected = {"cryptography": "50.0.1", "mcp": "1.27.0", "jieba": "0.42.1"}
+          for package, required in expected.items():
+              installed = version(package)
+              if installed != required:
+                  raise SystemExit(f"{package}=={required} required, found {installed}")
+              print(f"{package}=={installed}")
+          PY
+      - name: Lifecycle restore and release regression tests
+        if: matrix.os == 'ubuntu-latest'
+        run: >-
+          python -m pytest -q -rs -p no:cacheprovider
+          --basetemp "$RUNNER_TEMP/pytest-lifecycle-restore"
+          tests/test_lifecycle_restore.py
+          tests/test_restore_audit.py
+          tests/test_source_lifecycle.py
+          tests/test_legacy_migration.py
+          tests/test_legacy_originals.py
+          tests/test_release_boundaries.py
+          tests/test_runtime_dependencies.py
+          tests/test_store.py
+      - uses: actions/setup-node@v4
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        with:
+          node-version: '22'
+      - name: Build web client for the native runtime test
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Native local runtime test
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: >-
+          python -m pytest -q -rs -p no:cacheprovider
+          --basetemp "$RUNNER_TEMP/pytest-local-runtime"
+          --junitxml "$RUNNER_TEMP/lifecycle-local-runtime.xml"
+          tests/test_local_runtime.py
+      - name: Supported HTTP and MCP process tests
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: >-
+          python -m pytest -q -rs -p no:cacheprovider
+          --basetemp "$RUNNER_TEMP/pytest-restore-mcp"
+          --junitxml "$RUNNER_TEMP/lifecycle-mcp.xml"
+          tests/test_restore_audit.py::test_supported_http_start_stop_start
+          'tests/test_restore_audit.py::test_supported_mcp_stdio_start_stop_start[mcp]'
+          'tests/test_restore_audit.py::test_supported_mcp_stdio_start_stop_start[mcp-live]'
+      - name: Windows managed-directory junction test
+        if: matrix.os == 'windows-latest'
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from unittest.mock import patch
+
+          import pytest
+
+          class UseJunctionFallback:
+              @pytest.hookimpl(wrapper=True)
+              def pytest_runtest_call(self):
+                  # Require the existing test to exercise its real mklink /J fallback.
+                  with patch.object(Path, "symlink_to", side_effect=OSError("use junction fallback")):
+                      return (yield)
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          raise SystemExit(pytest.main([
+              "-q", "-rs", "-p", "no:cacheprovider",
+              "--basetemp", str(temp / "pytest-restore-junction"),
+              "--junitxml", str(temp / "lifecycle-junction.xml"),
+              "tests/test_restore_audit.py::test_head_rejects_linked_managed_directory",
+          ], plugins=[UseJunctionFallback()]))
+          PY
+      - name: Require native integration and junction tests to run without skips
+        if: matrix.python-version == '3.12'
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          required = {
+              "Linux": {"lifecycle-local-runtime.xml": 1, "lifecycle-mcp.xml": 3},
+              "Windows": {"lifecycle-junction.xml": 1},
+          }
+          temp = Path(os.environ["RUNNER_TEMP"])
+          for report, minimum in required[os.environ["RUNNER_OS"]].items():
+              root = ElementTree.parse(temp / report).getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+              fields = ("tests", "failures", "errors", "skipped")
+              counts = {field: sum(int(suite.attrib[field]) for suite in suites) for field in fields}
+              if counts["tests"] < minimum or any(counts[field] != 0 for field in fields[1:]):
+                  raise SystemExit(f"{report} did not pass all required tests: {counts}")
+              print(f"{report}: {counts}")
+          PY
+      - name: V4 raw receipts and live archive tests
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: >-
+          python -m pytest -q -rs -p no:cacheprovider
+          --basetemp "$RUNNER_TEMP/pytest-restore-raw"
+          tests/test_v4_raw_receipts.py
+          tests/test_live_raw_archive.py
+      - name: Portable Windows restore tests
+        if: matrix.os == 'windows-latest'
+        run: >-
+          python -m pytest -q -rs -p no:cacheprovider
+          --basetemp "$RUNNER_TEMP/pytest-restore-windows"
+          tests/test_lifecycle_restore.py::test_documented_golden_vectors
+          tests/test_lifecycle_restore.py::test_rejects_record_tampering_before_any_write
+          tests/test_lifecycle_restore.py::test_external_head_path_and_default_disabled
+          tests/test_lifecycle_restore.py::test_v11_migration_rolls_back_tables_views_and_version
+          tests/test_lifecycle_restore.py::test_offline_confirmation_exclusive_service_and_sqlite_locks
+          tests/test_lifecycle_restore.py::test_read_only_check_never_creates_wal_sidecars
+          tests/test_restore_audit.py::test_opened_head_stays_outside_managed_paths
+          tests/test_restore_audit.py::test_head_path_is_checked_on_the_open_handle
+          tests/test_restore_audit.py::test_head_normalizes_apparent_paths_with_parent_components
+          tests/test_restore_audit.py::test_documented_wal_to_delete_maintenance
+          tests/test_restore_audit.py::test_damaged_sidecars_are_refused_before_database_writes
+          tests/test_restore_audit.py::test_restore_rechecks_database_around_the_writable_lock
+      - name: Compile and verify public release ZIP
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          python -m compileall -q src
+          python scripts/release.py "$RUNNER_TEMP/serein-public.zip"
+          python - "$RUNNER_TEMP/serein-public.zip" <<'PY'
+          import sys
+          from zipfile import ZipFile
+
+          required = {
+              "src/serein/restore.py",
+              "src/serein/restore_manifest.py",
+              "src/serein/restore_sqlite.py",
+              "src/serein/core/schema_v11.sql",
+              "tests/test_lifecycle_restore.py",
+              "tests/test_restore_audit.py",
+          }
+          with ZipFile(sys.argv[1]) as archive:
+              missing = {f"serein-public/{path}" for path in required} - set(archive.namelist())
+          if missing:
+              raise SystemExit(f"Missing from public ZIP: {', '.join(sorted(missing))}")
+          print("Public ZIP contains all six lifecycle restore files")
+          PY

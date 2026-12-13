@@ -5,10 +5,13 @@ import json
 import re
 import sqlite3
 
-from .core.source_state import ensure_tombstone_trigger, raw_lifecycle
+from .core.source_state import (
+    ReplacementError, check_replacement, ensure_tombstone_trigger, raw_lifecycle, remember_replacement,
+    source_replacement,
+)
 from .core.store import Store, digest, encode, now
 from .extensions.pipeline_config import pipeline_lock
-from .source_dependencies import Dependencies
+from .source_dependencies import Dependencies, DependenciesUnproven, unproven_legacy_pipeline
 
 
 DOMAIN = "serein-source-lifecycle-v1"
@@ -37,6 +40,10 @@ def _read_object(pairs):
 
 def _identifier(value, pattern=IDENTIFIER):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def tombstone_id(source, source_event_id):
+    return "tombstone_" + digest(DOMAIN + "\0tombstone\0" + encode([source, source_event_id]))
 
 
 def _raw_id(value):
@@ -73,14 +80,15 @@ def _identity(request, *, replacement=False):
             "raw_id": request[prefix + "raw_id"]}
 
 
-def _raw_row(conn, identity):
+def _raw_row(conn, identity, *, body=True):
     if not conn.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='raw_events'").fetchone():
         return None
-    return conn.execute("SELECT * FROM raw_events WHERE source=? AND source_event_id=? AND id=?",
+    columns = "*" if body else "1"
+    return conn.execute(f"SELECT {columns} FROM raw_events WHERE source=? AND source_event_id=? AND id=?",
                         (identity["source"], identity["source_event_id"], identity["raw_id"])).fetchone()
 
 
-def _receipt(conn, key, fingerprint):
+def _receipt(conn, key, fingerprint, *, privacy_identity=None):
     existing = conn.execute(
         "SELECT request_sha256,receipt_json FROM source_lifecycle_operations WHERE operation_key=?", (key,)
     ).fetchone()
@@ -88,6 +96,10 @@ def _receipt(conn, key, fingerprint):
         return None
     if existing["request_sha256"] != fingerprint:
         raise LifecycleError(409, "operation_conflict")
+    if privacy_identity is not None and unproven_legacy_pipeline(conn, identity=privacy_identity):
+        # Older versions could acknowledge a deletion after losing its lineage.
+        # A retry cannot turn that historical receipt into proof of erasure.
+        raise LifecycleError(503, "pipeline_dependencies_unproven")
     return existing["receipt_json"]
 
 
@@ -127,9 +139,12 @@ def _precheck_privacy_delete(store, settings, identity):
     try:
         dependencies = Dependencies(conn, raw)
         dependencies.discover()
+        dependencies.require_pipeline_proof(erase=True)
         dependencies.check_retained_containers()
         from .recall.source_cleanup import _paths
         _paths(store, settings)
+    except DependenciesUnproven as exc:
+        raise LifecycleError(503, str(exc)) from None
     except (OSError, sqlite3.Error, ValueError):
         raise LifecycleError(503, "cleanup_unavailable") from None
 
@@ -161,32 +176,53 @@ def record(settings, request):
     operation_key = digest(DOMAIN + "\0operation\0" + encode([request["source"], request["operation_id"]]))
     fingerprint = digest(DOMAIN + "\0request\0" + encode(request))
     erase = action == "privacy_delete"
+    stable = identity["source"], identity["source_event_id"]
+    privacy_identity = stable if erase else None
 
     with Store(settings.database) as store, ExitStack() as locks:
         conn = store.conn
-        cached = _receipt(conn, operation_key, fingerprint)
+        cached = _receipt(conn, operation_key, fingerprint, privacy_identity=privacy_identity)
         if cached is not None:
             return cached, True
         previous_journal_mode = None
         if erase:
             _precheck_privacy_delete(store, settings, identity)
             previous_journal_mode = _prepare_privacy_store(store)
+        else:
+            # Retiring a batch rewrites its row. Scrub the previous cell so
+            # that a later privacy deletion cannot leave its retired copy.
+            conn.execute("PRAGMA main.secure_delete=ON")
 
         try:
             with store.transaction(immediate=True):
-                cached = _receipt(conn, operation_key, fingerprint)
+                cached = _receipt(conn, operation_key, fingerprint, privacy_identity=privacy_identity)
                 if cached is not None:
                     return cached, True
                 raw = _raw_row(conn, identity)
                 if raw is None:
                     raise LifecycleError(404, "target_not_found")
-                state = raw_lifecycle(conn, identity["source"], identity["source_event_id"])
-                if not erase and state != "active" and not (action == "hide" and state == "hidden"):
+                state = raw_lifecycle(conn, *stable)
+                existing_edge = source_replacement(conn, stable) if erase or replacement else None
+                edge = existing_edge
+                repeated = False
+                if replacement:
+                    edge = replacement["source"], replacement["source_event_id"]
+                    repeated = edge == existing_edge
+                    check_replacement(
+                        stable, edge, existing_edge, edge_of=lambda key: source_replacement(conn, key),
+                        is_active=lambda key: raw_lifecycle(conn, *key) == "active"
+                        and _raw_row(conn, replacement, body=False) is not None,
+                    )
+                    if repeated and _raw_row(conn, replacement, body=False) is None and not conn.execute(
+                        "SELECT 1 FROM source_lifecycle_sources WHERE raw_id=? "
+                        "AND replacement_source_event_id=? AND replacement_raw_id=?",
+                        (identity["raw_id"], replacement["source_event_id"], replacement["raw_id"]),
+                    ).fetchone():
+                        raise LifecycleError(409, "replacement_unavailable")
+                if not erase and state != "active" and not (
+                    action == "hide" and state == "hidden" or repeated and state == "superseded"
+                ):
                     raise LifecycleError(409, "target_unavailable")
-                if replacement and (replacement == identity or _raw_row(conn, replacement) is None
-                                    or raw_lifecycle(conn, replacement["source"],
-                                                     replacement["source_event_id"]) != "active"):
-                    raise LifecycleError(409, "replacement_unavailable")
 
                 if erase and settings.source.get("system") == identity["source"]:
                     raise LifecycleError(503, "cleanup_unavailable")
@@ -197,10 +233,12 @@ def record(settings, request):
                     ensure_tombstone_trigger(conn)
                 dependencies = Dependencies(conn, raw)
                 dependencies.discover()
+                dependencies.persist_pipeline_proof(erase=erase)
                 affected = dependencies.documents | dependencies.works
                 timestamp = now()
-                tombstone = ("tombstone_" + digest(DOMAIN + "\0tombstone\0"
-                             + encode([identity["source"], identity["source_event_id"]])) if erase else None)
+                tombstone = tombstone_id(identity["source"], identity["source_event_id"]) if erase else None
+                if edge is not None:
+                    remember_replacement(conn, stable, edge)
                 _change_state(conn, identity, replacement, ACTIONS[action], tombstone, timestamp)
                 conn.executemany(
                     "INSERT OR IGNORE INTO source_lifecycle_documents VALUES (?,?)",
@@ -227,6 +265,10 @@ def record(settings, request):
                     (operation_key, fingerprint, action, identity["raw_id"], receipt, timestamp),
                 )
             return receipt, False
+        except ReplacementError as exc:
+            raise LifecycleError(409, str(exc)) from None
+        except DependenciesUnproven as exc:
+            raise LifecycleError(503, str(exc)) from None
         finally:
             if erase:
                 _restore_journal_mode(conn, previous_journal_mode)

@@ -6,10 +6,11 @@ import logging
 import os
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ...core.source_state import active_raw_table, audit_raw_table, ensure_tombstone_trigger, raw_lifecycle
+from ...core.source_state import active_raw_table, audit_raw_table, ensure_tombstone_trigger, raw_ingest_block
 from .raw_text import strip_worldbook_context, strip_kelivo_memory_context, strip_rikkahub_time_context
 
 
@@ -121,64 +122,64 @@ class RawEventStore:
         return conn
 
     def _init_db(self) -> None:
-        conn = self._connect()
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS raw_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                source TEXT NOT NULL,
-                source_event_id TEXT NOT NULL DEFAULT '',
-                event_hash TEXT NOT NULL,
-                role TEXT NOT NULL,
-                text TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                ingested_at TEXT NOT NULL,
-                conversation_id TEXT NOT NULL DEFAULT '',
-                session_id TEXT NOT NULL DEFAULT '',
-                client TEXT NOT NULL DEFAULT '',
-                metadata_json TEXT NOT NULL DEFAULT '{}',
-                image_transcription_status TEXT NOT NULL DEFAULT '',
-                image_transcription_json TEXT,
-                image_transcription_updated_at TEXT,
-                UNIQUE(source, event_hash)
-            )
-            """
-        )
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(raw_events)")}
-        for name, declaration in (
-            ("image_transcription_status", "TEXT NOT NULL DEFAULT ''"),
-            ("image_transcription_json", "TEXT"),
-            ("image_transcription_updated_at", "TEXT"),
-        ):
-            if name not in columns:
-                conn.execute(f"ALTER TABLE raw_events ADD COLUMN {name} {declaration}")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_created ON raw_events(created_at DESC, id DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_source ON raw_events(source, created_at DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_session ON raw_events(source, session_id, id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_role ON raw_events(role, created_at DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_image_transcription "
-                     "ON raw_events(image_transcription_status) WHERE image_transcription_status != ''")
-        conn.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_events_source_event_id
-            ON raw_events(source, source_event_id)
-            WHERE source_event_id != ''
-            """
-        )
-        ensure_tombstone_trigger(conn)
-        try:
+        with closing(self._connect()) as conn, conn:
+            # Publish the delayed raw table and the lifecycle triggers together.
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
-                CREATE VIRTUAL TABLE IF NOT EXISTS raw_events_fts
-                USING fts5(text, source, conversation_id, session_id, content='raw_events', content_rowid='id')
+                CREATE TABLE IF NOT EXISTS raw_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    source_event_id TEXT NOT NULL DEFAULT '',
+                    event_hash TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    ingested_at TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    client TEXT NOT NULL DEFAULT '',
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    image_transcription_status TEXT NOT NULL DEFAULT '',
+                    image_transcription_json TEXT,
+                    image_transcription_updated_at TEXT,
+                    UNIQUE(source, event_hash)
+                )
                 """
             )
-            self.fts_enabled = True
-        except sqlite3.OperationalError as exc:
-            self.fts_enabled = False
-            logger.warning("raw_events FTS5 disabled: %s", exc)
-        conn.commit()
-        conn.close()
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(raw_events)")}
+            for name, declaration in (
+                ("image_transcription_status", "TEXT NOT NULL DEFAULT ''"),
+                ("image_transcription_json", "TEXT"),
+                ("image_transcription_updated_at", "TEXT"),
+            ):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE raw_events ADD COLUMN {name} {declaration}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_created ON raw_events(created_at DESC, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_source ON raw_events(source, created_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_session ON raw_events(source, session_id, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_role ON raw_events(role, created_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_raw_events_image_transcription "
+                         "ON raw_events(image_transcription_status) WHERE image_transcription_status != ''")
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_raw_events_source_event_id
+                ON raw_events(source, source_event_id)
+                WHERE source_event_id != ''
+                """
+            )
+            ensure_tombstone_trigger(conn)
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS raw_events_fts
+                    USING fts5(text, source, conversation_id, session_id, content='raw_events', content_rowid='id')
+                    """
+                )
+                self.fts_enabled = True
+            except sqlite3.OperationalError as exc:
+                self.fts_enabled = False
+                logger.warning("raw_events FTS5 disabled: %s", exc)
 
     def get_event(self, row_id: int) -> dict[str, Any] | None:
         conn = self._connect()
@@ -250,6 +251,8 @@ class RawEventStore:
                 inserted += 1
             elif status == "tombstoned":
                 tombstoned += 1
+            elif status == "held":
+                rejected += 1
             else:
                 duplicate += 1
             items.append(
@@ -397,8 +400,9 @@ class RawEventStore:
         self, conn: sqlite3.Connection, event: dict[str, Any], *, strict_fts: bool = False,
     ) -> tuple[str, int | None]:
         """Use the caller's write transaction, including its FTS and progress writes."""
-        if raw_lifecycle(conn, event["source"], event["source_event_id"]) == "tombstoned":
-            return "tombstoned", None
+        blocked = raw_ingest_block(conn, event["source"], event["source_event_id"])
+        if blocked:
+            return blocked, None
         cursor = conn.execute(
             """
             INSERT OR IGNORE INTO raw_events

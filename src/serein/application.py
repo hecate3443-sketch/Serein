@@ -184,6 +184,14 @@ class Services:
 
 class Application:
     def __init__(self, settings: Settings, *, extension_factories=None):
+        if settings.restore is None:
+            self._assemble(settings, extension_factories)
+        else:
+            from .restore import business_session
+            with business_session(settings, reuse=True):
+                self._assemble(settings, extension_factories)
+
+    def _assemble(self, settings, extension_factories):
         self.settings = settings
         self.services = Services(settings)
         self.contributions = Contributions(tools={

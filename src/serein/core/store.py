@@ -8,10 +8,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .source_state import TOMBSTONE_TRIGGER_SQL, document_lifecycle, raw_lifecycle, source_identity
+from .source_state import (TOMBSTONE_TRIGGER_SQL, document_lifecycle, ensure_tombstone_trigger,
+                           raw_lifecycle, source_identity)
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
+
+
+def restore_schema():
+    """Yield complete SQL statements without sqlite3.executescript's implicit commit."""
+    sql = Path(__file__).with_name("schema_v11.sql").read_text(encoding="utf-8")
+    statement = ""
+    for line in sql.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            yield statement
+            statement = ""
+    if statement.strip():
+        raise ValueError("Incomplete restore schema")
 
 
 def now():
@@ -97,6 +111,18 @@ class Store:
             extra = ("\n" + TOMBSTONE_TRIGGER_SQL) if has_raw else ""
             try:
                 self.conn.executescript("BEGIN;\n" + migration + extra + "\nCOMMIT;")
+            except BaseException:
+                self.close()
+                raise
+            version = 10
+        if version == 10:
+            try:
+                with self.transaction(immediate=True):
+                    # Read the version under the write lock in case another opener migrated first.
+                    if self.conn.execute("PRAGMA user_version").fetchone()[0] == 10:
+                        for statement in restore_schema():
+                            self.conn.execute(statement)
+                        ensure_tombstone_trigger(self.conn)
             except BaseException:
                 self.close()
                 raise

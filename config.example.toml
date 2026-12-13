@@ -6,6 +6,10 @@ index = "./.runtime/recall-index.sqlite"
 writable = true
 # Phase 4E-A synthetic rehearsal only. Keep disabled until Phase 4E-C passes.
 source_lifecycle = false
+# C1-A laboratory use. See docs/phase-4e-c-lifecycle-restore.md.
+[restore]
+enabled = false
+
 [recall]
 direct_threshold = 0.65
 max_cards = 2

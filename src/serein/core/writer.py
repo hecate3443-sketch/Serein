@@ -5,15 +5,16 @@ from datetime import date, datetime, timezone
 from uuid import uuid4
 
 from .source_state import is_document_active
-from .store import Store, Conflict, digest, encode, now, promoted_scene_id
+from .store import SCHEMA_VERSION, Store, Conflict, digest, encode, now, promoted_scene_id
 
 
 class Writer:
     def __init__(self, database, *, favorite_policy=None, promotion_policy=None, diary_writer=None):
         # Writing tools cannot initialize a typo path or implicitly migrate a DB.
         with Store(database, read_only=True) as existing:
-            if existing.conn.execute("PRAGMA user_version").fetchone()[0] not in (8, 9, 10):
-                raise ValueError("Initialize or migrate the runtime database to schema v8..v10 first")
+            version = existing.conn.execute("PRAGMA user_version").fetchone()[0]
+            if not 8 <= version <= SCHEMA_VERSION:
+                raise ValueError(f"Initialize or migrate the runtime database to schema v8..v{SCHEMA_VERSION} first")
         self.store = Store(database)
         self.favorite_policy = favorite_policy
         self.promotion_policy = promotion_policy
