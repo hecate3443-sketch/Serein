@@ -86,6 +86,10 @@ def test_native_services_auth_persistence_restart_and_port_conflict(tmp_path):
         assert not (runtime/'memory.control.json').exists()
         assert not (runtime/'gateway.control.json').exists()
         with socket.socket() as occupied:
+            # POSIX SO_REUSEADDR permits rebinding while closed connections
+            # are in TIME_WAIT. A listening socket still holds the port.
+            option = socket.SO_EXCLUSIVEADDRUSE if os.name == 'nt' else socket.SO_REUSEADDR
+            occupied.setsockopt(socket.SOL_SOCKET, option, 1)
             occupied.bind(('127.0.0.1',memory));occupied.listen()
             failed=run('start','memory',check=False)
             assert failed.returncode!=0
