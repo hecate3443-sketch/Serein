@@ -48,7 +48,7 @@ def routes(services,auth):
         maximum=max(0,min(5,int(body.get('max_notes',body.get('max_cards',2)))))
         char_limit=max(160,min(2400,int(body.get('max_chars',1200))))
         deadline=None if simulation else time.monotonic()+9.0
-        result=services.recall(query,method='semantic',mode='surface',min_cosine=.5,limit=max(1,maximum),
+        result=services.recall(query,method=None,mode='surface',min_cosine=.5,limit=max(1,maximum),
             user_utterance=True,
             delivered_ids=body.get('delivered_ids',[]),exclude_ids=body.get('exclude_ids',[]),
             use_passages=body.get('use_passages'),body_char_limit=char_limit,
@@ -58,6 +58,9 @@ def routes(services,auth):
             from ..core.preferences import Preferences, surface
             result = surface(result, Preferences(services._settings.database).match(query))
         cards=result['cards']
+        if result.get('method') == 'lexical':
+            # The Hook score is optional cosine similarity. Keep BM25 for ranking only.
+            cards = [{**card, 'score': None} for card in cards]
         context=GatewayService._clip_text(result['context'],max(160,min(12000,int(body.get('max_context_chars',4200)))))
         route=result.get('routing',{})
         semantic={'called':True,'route':route.get('route',''),'route_action':route.get('action','recall'),
