@@ -44,6 +44,7 @@ FROZEN_SCHEMAS = (
     "46de368e18f09bdc483f625a43c2d5cafe68437aae7a06bfa3d2ae7ac0e7aad1",
     "287e18215f2f47695551f2579431c6107537ca65a76329a49c4cd49c688186ad",
     "46501eb4a0d7e7fd049d4f15468faddc7bdcba0a1411d53f16360c1142392fd3",
+    "be24ed9776c68ab0a51f07d79e3630f28605284f3d4e7c3402960a986693c32b",
 )
 
 
@@ -291,7 +292,7 @@ def test_frozen_schema_bytes_and_idempotent_v10_upgrade(tmp_path):
     archive = raw_archive(Settings(path))
     insert(archive)
     with Store(path) as store:
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 12
         assert store.conn.execute("SELECT text FROM lifecycle_active_raw_events").fetchone()[0] == CANARY
         assert store.conn.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'raw_block_restored_%'").fetchone()[0] == 2
     before = path.read_bytes()
@@ -319,7 +320,7 @@ def test_v11_migration_rolls_back_tables_views_and_version(tmp_path, monkeypatch
     assert not read_rows_from_db(settings, "SELECT name FROM sqlite_master WHERE name LIKE 'source_restore_%'")
     with Store(path):
         pass
-    assert read_rows_from_db(settings, "PRAGMA user_version") == [(11,)]
+    assert read_rows_from_db(settings, "PRAGMA user_version") == [(12,)]
 
 
 def test_late_raw_creation_uses_persisted_guard(instance, tmp_path):
@@ -327,7 +328,7 @@ def test_late_raw_creation_uses_persisted_guard(instance, tmp_path):
     database = settings.database.parent / "deferred.db"
     settings = replace(settings, database=database)
     with Store(database) as store:
-        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 12
     bundle = authority.publish([authority.record("privacy_delete")])
     assert replay(settings, bundle)["records_applied"] == 1
     archive = raw_archive(settings)
@@ -599,7 +600,7 @@ def test_fresh_initialize_twice(instance):
     settings, _ = instance
     unmanaged = replace(settings, restore=None)
     before = read_rows_from_db(settings, "SELECT name,sql FROM sqlite_master ORDER BY name")
-    assert initialize(unmanaged)["schema"] == 11
+    assert initialize(unmanaged)["schema"] == 12
     assert read_rows_from_db(settings, "SELECT name,sql FROM sqlite_master ORDER BY name") == before
 
 

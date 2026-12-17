@@ -17,10 +17,13 @@ VERSION = 1
 GENESIS = "0" * 64
 RECORD_DOMAIN = b"serein-lifecycle-restore-v1/record\0"
 HEAD_DOMAIN = b"serein-lifecycle-restore-v1/head\0"
+EPOCH_TRANSITION_DOMAIN = b"serein-lifecycle-epoch-transition-v1\0"
+EPOCH_TRANSITION_KIND = "epoch_transition"
 MAX_SEQ = 2**63 - 1
 MAX_RECORDS = 4096
 MAX_RECORD_BYTES = 1536
 MAX_HEAD_BYTES = 4096
+MAX_TRANSITION_BYTES = 4096
 MAX_BUNDLE_BYTES = MAX_RECORDS * (MAX_RECORD_BYTES + 1) + MAX_HEAD_BYTES + 32
 CONFIG_FIELDS = {"enabled", "ledger_id", "epoch", "lineage", "signed_head", "keys"}
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -31,6 +34,10 @@ RECORD_FIELDS = SCOPE | {
     "request_fingerprint", "record_hash",
 }
 HEAD_FIELDS = SCOPE | {"record_hash", "key_id", "signature"}
+EPOCH_TRANSITION_FIELDS = {
+    "manifest_version", "kind", "lineage", "ledger_id", "from_epoch",
+    "from_final_seq", "from_final_hash", "to_epoch", "key_id", "signature",
+}
 
 
 class RestoreError(ValueError):
@@ -240,13 +247,7 @@ def _head_bytes(settings):
     return data
 
 
-def read_head(settings):
-    config = settings.restore
-    head = _canonical_json(_head_bytes(settings), "head")
-    payload, signature = _head_payload(head, config)
-    public_key = config.keys.get(head["key_id"])
-    if public_key is None:
-        raise RestoreError("head_unknown_key")
+def _verify_ed25519(public_key, signature, payload, bad_reason):
     try:
         from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -257,8 +258,60 @@ def read_head(settings):
     except UnsupportedAlgorithm:
         raise RestoreError("ed25519_unavailable") from None
     except (InvalidSignature, ValueError):
-        raise RestoreError("head_bad_signature") from None
+        raise RestoreError(bad_reason) from None
+
+
+def read_head(settings):
+    config = settings.restore
+    head = _canonical_json(_head_bytes(settings), "head")
+    payload, signature = _head_payload(head, config)
+    public_key = config.keys.get(head["key_id"])
+    if public_key is None:
+        raise RestoreError("head_unknown_key")
+    _verify_ed25519(public_key, signature, payload, "head_bad_signature")
     return head
+
+
+def parse_epoch_transition_bytes(data, config):
+    cert = _canonical_json(data, "transition")
+    if not isinstance(cert, dict) or cert.keys() != EPOCH_TRANSITION_FIELDS:
+        raise RestoreError("transition_invalid")
+    if (type(cert["manifest_version"]) is not int or cert["manifest_version"] != VERSION
+            or cert["kind"] != EPOCH_TRANSITION_KIND
+            or not all(_matches(IDENTIFIER, cert[k]) for k in ("lineage", "ledger_id", "from_epoch", "to_epoch", "key_id"))
+            or cert["from_epoch"] == cert["to_epoch"]
+            or not _matches(SEQ, cert["from_final_seq"]) or int(cert["from_final_seq"]) > MAX_SEQ
+            or not _matches(HEX, cert["from_final_hash"])
+            or (cert["from_final_seq"] == "0") != (cert["from_final_hash"] == GENESIS)):
+        raise RestoreError("transition_invalid")
+    if cert["lineage"] != config.lineage:
+        raise RestoreError("lineage_mismatch")
+    if cert["ledger_id"] != config.ledger_id:
+        raise RestoreError("ledger_scope_mismatch")
+    if config.epoch not in (cert["from_epoch"], cert["to_epoch"]):
+        raise RestoreError("ledger_scope_mismatch")
+    signature = _base64(cert["signature"], 64, "transition_invalid_signature_encoding")
+    public_key = config.keys.get(cert["key_id"])
+    if public_key is None:
+        raise RestoreError("transition_unknown_key")
+    unsigned = {k: cert[k] for k in EPOCH_TRANSITION_FIELDS - {"signature"}}
+    payload = EPOCH_TRANSITION_DOMAIN + encode(unsigned).encode("utf-8")
+    _verify_ed25519(public_key, signature, payload, "transition_bad_signature")
+    return cert, digest(data)
+
+
+def read_epoch_transition(path, config):
+    try:
+        with os.fdopen(_open_descriptor(Path(path)), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError
+            if info.st_size > MAX_TRANSITION_BYTES:
+                raise RestoreError("transition_too_large")
+            data = _bounded_bytes(file, MAX_TRANSITION_BYTES, "transition")
+    except OSError:
+        raise RestoreError("transition_unreadable") from None
+    return parse_epoch_transition_bytes(data, config)
 
 
 def _record(record, config):

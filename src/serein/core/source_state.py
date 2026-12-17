@@ -217,7 +217,11 @@ def generation(conn):
         return 0
     applied = conn.execute("SELECT COALESCE(max(rowid),0) FROM source_lifecycle_operations").fetchone()[0]
     if restore_state_available(conn):
-        applied += conn.execute("SELECT COALESCE(max(seq),0) FROM source_restore_receipts").fetchone()[0]
+        applied += conn.execute("SELECT count(*) FROM source_restore_receipts").fetchone()[0]
+        if conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE name='source_restore_epoch_transitions' AND type='table'"
+        ).fetchone():
+            applied += conn.execute("SELECT count(*) FROM source_restore_epoch_transitions").fetchone()[0]
     return applied
 
 

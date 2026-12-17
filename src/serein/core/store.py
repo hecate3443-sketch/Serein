@@ -12,12 +12,12 @@ from .source_state import (TOMBSTONE_TRIGGER_SQL, document_lifecycle, ensure_tom
                            raw_lifecycle, source_identity)
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
-def restore_schema():
+def _schema_statements(filename):
     """Yield complete SQL statements without sqlite3.executescript's implicit commit."""
-    sql = Path(__file__).with_name("schema_v11.sql").read_text(encoding="utf-8")
+    sql = Path(__file__).with_name(filename).read_text(encoding="utf-8")
     statement = ""
     for line in sql.splitlines(keepends=True):
         statement += line
@@ -25,7 +25,17 @@ def restore_schema():
             yield statement
             statement = ""
     if statement.strip():
-        raise ValueError("Incomplete restore schema")
+        raise ValueError(f"Incomplete schema: {filename}")
+
+
+def restore_schema():
+    """Yield complete SQL statements for v11 without sqlite3.executescript's implicit commit."""
+    yield from _schema_statements("schema_v11.sql")
+
+
+def restore_v12_schema():
+    """Yield complete SQL statements for v12 without sqlite3.executescript's implicit commit."""
+    yield from _schema_statements("schema_v12.sql")
 
 
 def now():
@@ -126,6 +136,26 @@ class Store:
             except BaseException:
                 self.close()
                 raise
+            version = 11
+        if version == 11:
+            try:
+                self.conn.execute("PRAGMA foreign_keys=OFF")
+                with self.transaction(immediate=True):
+                    if self.conn.execute("PRAGMA user_version").fetchone()[0] == 11:
+                        for statement in restore_v12_schema():
+                            self.conn.execute(statement)
+                        if self.conn.execute("PRAGMA foreign_key_check").fetchall():
+                            raise sqlite3.IntegrityError("Schema v12 foreign key check failed")
+                        ensure_tombstone_trigger(self.conn)
+            except BaseException:
+                self.close()
+                raise
+            finally:
+                try:
+                    self.conn.execute("PRAGMA foreign_keys=ON")
+                except sqlite3.ProgrammingError:
+                    pass
+            version = 12
 
     def close(self):
         self.conn.close()
