@@ -174,6 +174,53 @@ def test_v12_migration_rolls_back_atomically_on_fault(tmp_path, monkeypatch):
         assert store.conn.execute("PRAGMA user_version").fetchone()[0] == 12
 
 
+@pytest.mark.parametrize("action", ["hide", "supersede", "privacy_delete"])
+def test_hook_without_embedding_still_filters_restored_documents(instance, tmp_path, action):
+    pytest.importorskip("mcp")
+    client_type = pytest.importorskip("fastapi.testclient").TestClient
+    from serein.api.http import create_app
+
+    settings, authority = instance
+    indexed = replace(settings, index=tmp_path / "index" / "sealed.db")
+    archive = raw_archive(indexed)
+    insert(archive, EVENT, text=CANARY)
+    insert(archive, "replacement", source=OTHER, text="Synthetic retained original")
+    _seed_doc(indexed.database, "scene_private", EVENT, CANARY)
+    _seed_doc(indexed.database, "scene_retained", "replacement", "Synthetic retained", source=OTHER)
+
+    def recall(client, title, **options):
+        result = client.post("/api/hook/recall", json={"query": title, **options})
+        assert result.status_code == 200, result.text
+        payload = result.json()
+        assert payload["debug"]["typed_event_scene_live"]["method"] == "lexical"
+        assert all(card.get("score") is None for card in payload["cards"])
+        return payload["recalled_ids"]
+
+    def open_hook():
+        return client_type(create_app(indexed, token="synthetic-hook", live=True),
+                           headers={"Authorization": "Bearer synthetic-hook"})
+
+    replay(indexed, authority.publish([]))
+    assert restore.rebuild_index(indexed, confirmation=STOPPED)["startup"]["status"] == "ready"
+    with open_hook() as client:
+        assert recall(client, "Title scene_private") == ["scene:scene_private"]
+        assert recall(client, "Title scene_private", delivered_ids=["scene:scene_private"]) == []
+
+    with closing(sqlite3.connect(indexed.database)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    record = authority.record(action)
+    replay(indexed, authority.publish([record]))
+    assert restore.rebuild_index(indexed, confirmation=STOPPED)["startup"]["status"] == "ready"
+    with open_hook() as client:
+        # Simulate a stale candidate arriving after the startup check.
+        with closing(sqlite3.connect(indexed.index)) as conn, conn:
+            conn.execute("INSERT INTO documents VALUES ('scene_private', 'scene', 'stale')")
+            conn.execute("INSERT INTO terms VALUES ('scene_private', 'title scene private', ?)",
+                         (CANARY,))
+        assert recall(client, "Title scene_private") == []
+        assert recall(client, "Title scene_retained") == ["scene:scene_retained"]
+
+
 def test_managed_index_generation_rebuild_invalidation_and_tamper_blocking(instance, tmp_path):
     settings, authority = instance
     index_path = settings.database.parent / "search.index.db"

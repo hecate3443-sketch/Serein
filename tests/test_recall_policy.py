@@ -169,6 +169,7 @@ def test_semantic_admission_requires_reranking_full_original_question(setup, mon
 
 def test_saved_threshold_and_simulation_override_change_only_final_admission(setup, monkeypatch):
     from dataclasses import replace
+    from importlib import import_module
     from fastapi.testclient import TestClient
     from serein.api.http import create_app
     from serein.application import Application
@@ -181,8 +182,11 @@ def test_saved_threshold_and_simulation_override_change_only_final_admission(set
     class Embedding:
         def __init__(self,*args,**kwargs):pass
         def query(self,text):return {'query':text,'profile':profile,'embedding':[1,0]}
-    monkeypatch.setattr('serein.adapters.embedding.EmbeddingClient',Embedding)
-    monkeypatch.setattr('serein.adapters.reranker.RerankerClient',lambda **kwargs:lambda text,docs:{doc['ref']:.62 for doc in docs})
+    monkeypatch.setattr(import_module('serein.adapters.embedding'), 'EmbeddingClient', Embedding)
+    monkeypatch.setattr(
+        import_module('serein.adapters.reranker'), 'RerankerClient',
+        lambda **kwargs: lambda text, docs: {doc['ref']: .62 for doc in docs},
+    )
     settings=replace(setup,writable=True,embedding={'endpoint':'unused'},reranker={'endpoint':'unused'})
     state=read_settings(settings.database)
     domains=state['tagging']['domains']
@@ -198,6 +202,8 @@ def test_saved_threshold_and_simulation_override_change_only_final_admission(set
     trial=client.post('/api/hook/recall',json=request)
     assert trial.status_code==200,trial.text
     assert trial.json()['recalled_ids']==['scene:scene_a']
+    assert trial.json()['debug']['typed_event_scene_live']['method'] == 'semantic'
+    assert trial.json()['cards'][0]['score'] == 1.0
     assert trial.json()['debug']['typed_event_scene_live']['direct_threshold']==.6
     assert trial.json()['injected'] is False
     assert read_settings(settings.database)==saved
