@@ -23,6 +23,11 @@ def main():
     restore_apply = restore_commands.add_parser('apply', aliases=['resume'])
     restore_apply.add_argument('bundle', type=Path)
     restore_apply.add_argument('--confirm', required=True, choices=['SERVICES_STOPPED'])
+    restore_transition = restore_commands.add_parser('transition-epoch')
+    restore_transition.add_argument('certificate', type=Path)
+    restore_transition.add_argument('--confirm', required=True, choices=['SERVICES_STOPPED'])
+    restore_rebuild = restore_commands.add_parser('rebuild-index')
+    restore_rebuild.add_argument('--confirm', required=True, choices=['SERVICES_STOPPED'])
     semantic = sub.add_parser('prepare-routes', help='Configure the index profile and embed authored route examples')
     semantic.add_argument('--profile',type=Path,required=True)
     semantic.add_argument('--examples',type=Path,required=True)
@@ -157,6 +162,10 @@ def _restore_command(args, parser):
             result = restore.status(settings)
         elif args.restore_command in ("verify", "dry-run"):
             result = restore.verify(settings, args.bundle)
+        elif args.restore_command == "transition-epoch":
+            result = restore.transition_epoch(settings, args.certificate, confirmation=args.confirm)
+        elif args.restore_command == "rebuild-index":
+            result = restore.rebuild_index(settings, confirmation=args.confirm)
         else:
             result = restore.apply(settings, args.bundle, confirmation=args.confirm)
     except restore.RestoreError as exc:

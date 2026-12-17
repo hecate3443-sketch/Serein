@@ -9,9 +9,12 @@ from .core.source_state import (
     RAW_LIFECYCLE_TRIGGERS, RESTORE_GUARD_TRIGGERS, STATE_ORDER, ReplacementError,
     check_replacement, remember_replacement, source_replacement,
 )
-from .core.store import now, restore_schema
+from .core.store import now, restore_schema, restore_v12_schema
 from .file_lock import exclusive_lock
-from .restore_manifest import GENESIS, RestoreError, read_bundle, read_head
+from .restore_index import build_sealed_index, check_index_blocker
+from .restore_manifest import (
+    GENESIS, RestoreError, read_bundle, read_epoch_transition, read_head,
+)
 from .restore_sqlite import inspect_journal
 from .source_dependencies import Dependencies, DependenciesUnproven, unproven_legacy_pipeline
 from .source_lifecycle import ACTIONS
@@ -22,6 +25,7 @@ _ADMISSION = ContextVar("restore_business_admission", default=None)
 _REQUIRED = {
     "source_restore_cursor": "table", "source_restore_receipts": "table",
     "source_restore_guards": "table", "source_restore_documents": "table",
+    "source_restore_epoch_transitions": "table", "source_restore_index_generations": "table",
     "source_lifecycle_sources": "table", "source_lifecycle_documents": "table",
     "source_lifecycle_operations": "table", "lifecycle_active_raw_events": "view",
     "lifecycle_raw_audit": "view",
@@ -76,19 +80,46 @@ def _database(settings, *, writable=False, journal=None):
         raise RestoreError("database_unavailable") from None
 
 
-def _check_schema(conn):
-    if (conn.execute("PRAGMA main.user_version").fetchone()[0] != 11
-            or conn.execute("PRAGMA main.application_id").fetchone()[0] != 0x53524E31):
-        raise RestoreError("schema_v11_required")
-    schema = {row["name"]: row for row in conn.execute("SELECT name,type,sql FROM main.sqlite_master")}
-    if any(name not in schema or schema[name]["type"] != kind for name, kind in _REQUIRED.items()):
-        raise RestoreError("schema_v11_incomplete")
+def _normalize_create_sql(sql, name):
+    return sql.replace(f'CREATE TABLE "{name}"', f"CREATE TABLE {name}", 1)
+
+
+def _expected_v12_ddl():
+    expected = {}
+    replaced = {"source_restore_receipts", "source_restore_guards"}
     for statement in restore_schema():
         _, marker, definition = statement.partition("CREATE ")
         if marker:
             _, name, *_ = definition.split()
-            if schema.get(name) is None or schema[name]["sql"] != marker + definition.strip().rstrip(";"):
-                raise RestoreError("schema_v11_incomplete")
+            if name not in replaced:
+                expected[name] = marker + definition.strip().rstrip(";")
+    renames = {
+        "source_restore_receipts_v12": "source_restore_receipts",
+        "source_restore_guards_v12": "source_restore_guards",
+    }
+    for statement in restore_v12_schema():
+        _, marker, definition = statement.partition("CREATE ")
+        if marker:
+            _, name, *_ = definition.split()
+            final_name = renames.get(name, name)
+            sql = marker + definition.strip().rstrip(";")
+            if name in renames:
+                sql = sql.replace(f"CREATE TABLE {name}", f"CREATE TABLE {final_name}", 1)
+            expected[final_name] = sql
+    return expected
+
+
+def _check_schema(conn):
+    if (conn.execute("PRAGMA main.user_version").fetchone()[0] != 12
+            or conn.execute("PRAGMA main.application_id").fetchone()[0] != 0x53524E31):
+        raise RestoreError("schema_v12_required")
+    schema = {row["name"]: row for row in conn.execute("SELECT name,type,sql FROM main.sqlite_master")}
+    if any(name not in schema or schema[name]["type"] != kind for name, kind in _REQUIRED.items()):
+        raise RestoreError("schema_v12_incomplete")
+    for name, expected_sql in _expected_v12_ddl().items():
+        entry = schema.get(name)
+        if entry is None or _normalize_create_sql(entry["sql"], name) != expected_sql:
+            raise RestoreError("schema_v12_incomplete")
     if "raw_events" in schema:
         for name, sql in (RAW_LIFECYCLE_TRIGGERS | RESTORE_GUARD_TRIGGERS).items():
             expected = sql.replace(" IF NOT EXISTS", "").rstrip(";")
@@ -101,34 +132,84 @@ def _check_schema(conn):
             raise RestoreError("tombstoned_raw_present")
 
 
-def _cursor(conn, config, *, check_history=False):
+def _epoch_ranks(conn, lineage, ledger_id, current_epoch):
+    rows = conn.execute("SELECT * FROM source_restore_epoch_transitions").fetchall()
+    by_to = {}
+    for row in rows:
+        if (row["lineage"], row["ledger_id"]) != (lineage, ledger_id):
+            raise RestoreError("epoch_history_inconsistent")
+        if row["from_epoch"] == current_epoch:
+            raise RestoreError("epoch_history_inconsistent")
+        by_to[row["to_epoch"]] = row
+    chain = [current_epoch]
+    visited = {current_epoch}
+    cursor_epoch = current_epoch
+    while cursor_epoch in by_to:
+        row = by_to[cursor_epoch]
+        prev_epoch = row["from_epoch"]
+        if prev_epoch in visited:
+            raise RestoreError("epoch_history_inconsistent")
+        tip = conn.execute(
+            "SELECT seq,record_hash FROM source_restore_receipts WHERE ledger_id=? AND epoch=? ORDER BY seq DESC LIMIT 1",
+            (ledger_id, prev_epoch),
+        ).fetchone()
+        if (tuple(tip) if tip else (0, GENESIS)) != (row["from_final_seq"], row["from_final_hash"]):
+            raise RestoreError("cursor_inconsistent")
+        count = conn.execute(
+            "SELECT count(*) FROM source_restore_receipts WHERE ledger_id=? AND epoch=?",
+            (ledger_id, prev_epoch),
+        ).fetchone()[0]
+        if count != row["from_final_seq"]:
+            raise RestoreError("receipt_history_incomplete")
+        visited.add(prev_epoch)
+        chain.append(prev_epoch)
+        cursor_epoch = prev_epoch
+    if len(chain) - 1 != len(rows):
+        raise RestoreError("epoch_history_inconsistent")
+    chain.reverse()
+    return {epoch: idx for idx, epoch in enumerate(chain)}
+
+
+def _cursor(conn, config, *, check_history=False, expected_epoch=None):
+    target_epoch = config.epoch if expected_epoch is None else expected_epoch
     row = conn.execute("SELECT * FROM source_restore_cursor WHERE singleton=1").fetchone()
     if row is None:
         if conn.execute("SELECT 1 FROM source_restore_receipts UNION ALL "
                         "SELECT 1 FROM source_restore_guards UNION ALL "
-                        "SELECT 1 FROM source_restore_documents LIMIT 1").fetchone():
+                        "SELECT 1 FROM source_restore_documents UNION ALL "
+                        "SELECT 1 FROM source_restore_epoch_transitions UNION ALL "
+                        "SELECT 1 FROM source_restore_index_generations LIMIT 1").fetchone():
             raise RestoreError("cursor_inconsistent")
         return None
     if row["lineage"] != config.lineage:
         raise RestoreError("lineage_mismatch")
-    if (row["ledger_id"], row["epoch"]) != (config.ledger_id, config.epoch):
+    if (row["ledger_id"], row["epoch"]) != (config.ledger_id, target_epoch):
         raise RestoreError("ledger_scope_mismatch")
     if row["state"] not in ("ready", "recovering"):
         raise RestoreError("cursor_inconsistent")
     if check_history:
+        ranks = _epoch_ranks(conn, config.lineage, config.ledger_id, target_epoch)
+        if conn.execute("SELECT 1 FROM source_restore_receipts WHERE ledger_id!=? LIMIT 1",
+                        (config.ledger_id,)).fetchone():
+            raise RestoreError("cursor_inconsistent")
+        receipt_epochs = {
+            r[0] for r in conn.execute("SELECT DISTINCT epoch FROM source_restore_receipts")
+        }
+        if not receipt_epochs.issubset(ranks):
+            raise RestoreError("cursor_inconsistent")
         seq, record_hash = _position(row)
-        tip = conn.execute("SELECT seq,record_hash FROM source_restore_receipts ORDER BY seq DESC LIMIT 1").fetchone()
+        tip = conn.execute(
+            "SELECT seq,record_hash FROM source_restore_receipts WHERE ledger_id=? AND epoch=? ORDER BY seq DESC LIMIT 1",
+            (config.ledger_id, target_epoch),
+        ).fetchone()
         if (tuple(tip) if tip else (0, GENESIS)) != (seq, record_hash):
             raise RestoreError("cursor_inconsistent")
         count = conn.execute("SELECT count(*) FROM source_restore_receipts WHERE ledger_id=? AND epoch=?",
-                             (config.ledger_id, config.epoch)).fetchone()[0]
+                             (config.ledger_id, target_epoch)).fetchone()[0]
         if count != seq:
             raise RestoreError("receipt_history_incomplete")
         if conn.execute(
-            "SELECT 1 FROM source_restore_receipts r LEFT JOIN source_restore_guards g USING(source,source_event_id) "
-            "WHERE g.seq IS NULL OR g.seq<r.seq LIMIT 1"
-        ).fetchone() or conn.execute(
-            "SELECT 1 FROM source_restore_guards g LEFT JOIN source_restore_receipts r USING(seq) "
+            "SELECT 1 FROM source_restore_guards g LEFT JOIN source_restore_receipts r USING(epoch, seq) "
             "WHERE r.seq IS NULL OR (g.source,g.source_event_id,g.ledger_id,g.epoch,g.record_hash,g.lifecycle) "
             "!= (r.source,r.source_event_id,r.ledger_id,r.epoch,r.record_hash,r.result) LIMIT 1"
         ).fetchone() or conn.execute(
@@ -137,6 +218,14 @@ def _cursor(conn, config, *, check_history=False):
             "AND p.source_event_id=g.source_event_id AND p.kind='complete') LIMIT 1"
         ).fetchone():
             raise RestoreError("restore_guard_inconsistent")
+        for pair in conn.execute(
+            "SELECT r.epoch AS r_epoch, r.seq AS r_seq, g.epoch AS g_epoch, g.seq AS g_seq "
+            "FROM source_restore_receipts r LEFT JOIN source_restore_guards g USING(source, source_event_id)"
+        ):
+            if pair["g_seq"] is None or pair["g_epoch"] not in ranks:
+                raise RestoreError("restore_guard_inconsistent")
+            if (ranks[pair["g_epoch"]], pair["g_seq"]) < (ranks[pair["r_epoch"]], pair["r_seq"]):
+                raise RestoreError("restore_guard_inconsistent")
     return row
 
 
@@ -150,7 +239,10 @@ def _head_position(head):
 
 def _check_receipt(conn, record, *, expected):
     seq = int(record["seq"])
-    receipt = conn.execute("SELECT * FROM source_restore_receipts WHERE seq=?", (seq,)).fetchone()
+    receipt = conn.execute(
+        "SELECT * FROM source_restore_receipts WHERE epoch=? AND seq=?",
+        (record["epoch"], seq),
+    ).fetchone()
     if expected:
         if not receipt or any(receipt[field] != record[field] for field in _RECORD_RECEIPT_FIELDS):
             raise RestoreError("ledger_fork")
@@ -187,51 +279,11 @@ def _require_next(position, record):
         raise RestoreError("cursor_chain_mismatch")
 
 
-def _oauth_schema_only(path):
-    # This separate database is created by the existing HTTP OAuth host.
-    # Check its catalog without loading clients, grants, or token metadata.
-    journal = inspect_journal(path)
-    with closing(sqlite3.connect(journal.readonly_uri(), uri=True, timeout=0)) as conn:
-        tables = {row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table','view','trigger')"
-        )}
-    journal.unchanged()
-    return tables == {"oauth_clients", "oauth_codes", "oauth_grants", "oauth_meta"}
+def _index_blocker(settings, conn, cursor=None, *, expected_watermark=None):
+    return check_index_blocker(settings, conn, cursor, expected_watermark=expected_watermark)
 
 
-def _index_blocker(settings, conn):
-    # C1-A admits an isolated main store only. A dedicated DB directory lets us
-    # detect dormant or unrecognized siblings without opening derived stores.
-    if (settings.index or settings.embedding or settings.background or settings.source
-            or any(settings.recall.get(key) for key in ("routing_file", "germany_policy_file"))):
-        return "unverified_derived_storage"
-    try:
-        from .deployment import read_from_store
-        saved = read_from_store(SimpleNamespace(conn=conn))
-        if saved["assignments"].get("embedding") or any(
-                saved["recall"].get(key) for key in ("routing_file", "germany_policy_file")):
-            return "unverified_derived_storage"
-        db = settings.database.resolve(strict=True)
-        allowed = {db.name + suffix for suffix in (
-            "", "-wal", "-shm", "-journal", ".lifecycle-restore.lock", ".pipeline-execution.lock",
-            ".embedding-index.lock")}
-        allowed.add(db.with_suffix(".scene-jobs.lock").name)
-        oauth = db.with_name(db.stem + ".oauth.db")
-        if oauth.exists() and not oauth.is_symlink() and oauth.is_file() and _oauth_schema_only(oauth):
-            allowed.update(oauth.name + suffix for suffix in ("", "-wal", "-shm", "-journal"))
-        if settings.config_file is not None and settings.config_file.parent == db.parent:
-            allowed.add(settings.config_file.name)
-        for entry in db.parent.iterdir():
-            if entry.name == "sqlite-tmp" and not entry.is_symlink() and entry.is_dir() and not any(entry.iterdir()):
-                continue
-            if entry.name not in allowed or entry.is_symlink() or not entry.is_file():
-                return "unverified_derived_storage"
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
-        return "derived_storage_unverified"
-    return None
-
-
-def _readiness(settings, conn, cursor, head):
+def _core_readiness(conn, cursor, head):
     if cursor is None:
         return "cursor_missing"
     seq, record_hash = _position(cursor)
@@ -246,7 +298,14 @@ def _readiness(settings, conn, cursor, head):
         return "recovery_incomplete"
     if unproven_legacy_pipeline(conn):
         return "pipeline_dependencies_unproven"
-    return _index_blocker(settings, conn)
+    return None
+
+
+def _readiness(settings, conn, cursor, head):
+    core = _core_readiness(conn, cursor, head)
+    if core:
+        return core
+    return _index_blocker(settings, conn, cursor)
 
 
 def require_ready(settings):
@@ -338,8 +397,16 @@ def _inputs(settings, bundle):
 def verify(settings, bundle):
     head, records = _inputs(settings, bundle)
     with _database(settings) as conn:
-        _, pending = _plan(conn, settings, records, head)
-        blocker = "pipeline_dependencies_unproven" if unproven_legacy_pipeline(conn) else _index_blocker(settings, conn)
+        cursor, pending = _plan(conn, settings, records, head)
+        expected_watermark = (
+            settings.restore.lineage,
+            head["ledger_id"],
+            head["epoch"],
+            int(head["seq"]),
+            head["record_hash"],
+        )
+        blocker = ("pipeline_dependencies_unproven" if unproven_legacy_pipeline(conn)
+                   else _index_blocker(settings, conn, cursor, expected_watermark=expected_watermark))
     return {"status": "verified", "pending": len(pending), "head_seq": head["seq"],
             "startup_blocker": blocker}
 
@@ -500,6 +567,164 @@ def apply(settings, bundle, *, confirmation):
                     _replay(conn, settings, pending, head)
         result = status(settings)
     return {"status": "applied", "records_applied": len(pending), "startup": result}
+
+
+def _check_transition_preconditions(conn, config, cert):
+    _check_schema(conn)
+    cursor = _cursor(conn, config, check_history=True, expected_epoch=cert["from_epoch"])
+    if cursor is None:
+        raise RestoreError("cursor_missing")
+    if cursor["state"] != "ready":
+        raise RestoreError("recovery_incomplete")
+    seq, record_hash = _position(cursor)
+    final_seq, final_hash = int(cert["from_final_seq"]), cert["from_final_hash"]
+    if seq < final_seq:
+        raise RestoreError("cursor_behind_head")
+    if seq > final_seq:
+        raise RestoreError("head_behind_cursor")
+    if record_hash != final_hash:
+        raise RestoreError("ledger_fork")
+    if unproven_legacy_pipeline(conn):
+        raise RestoreError("pipeline_dependencies_unproven")
+    to_epoch = cert["to_epoch"]
+    if conn.execute(
+        "SELECT 1 FROM source_restore_epoch_transitions WHERE from_epoch=? OR to_epoch=? "
+        "UNION ALL SELECT 1 FROM source_restore_receipts WHERE epoch=? LIMIT 1",
+        (to_epoch, to_epoch, to_epoch),
+    ).fetchone():
+        raise RestoreError("epoch_already_used")
+    return cursor
+
+
+def transition_epoch(settings, certificate, *, confirmation):
+    if confirmation != _STOPPED:
+        raise RestoreError("confirm_services_stopped")
+    config = _config(settings)
+    cert, cert_sha256 = read_epoch_transition(certificate, config)
+    journal = _journal(settings)
+    with _maintenance_locks(settings, replay=True):
+        with _database(settings, journal=journal) as conn:
+            _check_transition_preconditions(conn, config, cert)
+        with _database(settings, writable=True, journal=journal) as conn:
+            rechecked, rechecked_sha = read_epoch_transition(certificate, config)
+            if (rechecked, rechecked_sha) != (cert, cert_sha256):
+                raise RestoreError("transition_changed")
+            _check_transition_preconditions(conn, config, cert)
+            conn.rollback()
+            journal.unchanged()
+            conn.execute("PRAGMA main.synchronous=FULL")
+            if conn.execute("PRAGMA main.journal_mode").fetchone()[0] != "delete":
+                raise RestoreError("durable_journal_unavailable")
+            conn.execute("PRAGMA main.secure_delete=ON")
+            timestamp = now()
+            with _transaction(conn):
+                _check_transition_preconditions(conn, config, cert)
+                conn.execute(
+                    "INSERT INTO source_restore_epoch_transitions VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        cert["from_epoch"],
+                        cert["to_epoch"],
+                        cert["lineage"],
+                        cert["ledger_id"],
+                        int(cert["from_final_seq"]),
+                        cert["from_final_hash"],
+                        cert_sha256,
+                        cert["key_id"],
+                        timestamp,
+                    ),
+                )
+                updated = conn.execute(
+                    "UPDATE source_restore_cursor SET epoch=?, applied_seq=0, applied_hash=?, "
+                    "state='ready', updated_at=? "
+                    "WHERE singleton=1 AND lineage=? AND ledger_id=? AND epoch=? "
+                    "AND applied_seq=? AND applied_hash=?",
+                    (
+                        cert["to_epoch"],
+                        GENESIS,
+                        timestamp,
+                        cert["lineage"],
+                        cert["ledger_id"],
+                        cert["from_epoch"],
+                        int(cert["from_final_seq"]),
+                        cert["from_final_hash"],
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise RestoreError("cursor_inconsistent")
+        result = status(settings)
+    return {
+        "status": "transitioned",
+        "lineage": cert["lineage"],
+        "ledger_id": cert["ledger_id"],
+        "from_epoch": cert["from_epoch"],
+        "to_epoch": cert["to_epoch"],
+        "from_final_seq": cert["from_final_seq"],
+        "from_final_hash": cert["from_final_hash"],
+        "certificate_sha256": cert_sha256,
+        "startup": result,
+    }
+
+
+def rebuild_index(settings, *, confirmation):
+    if confirmation != _STOPPED:
+        raise RestoreError("confirm_services_stopped")
+    config = _config(settings)
+    if settings.index is None:
+        raise RestoreError("index_not_configured")
+    head = read_head(settings)
+    journal = _journal(settings)
+    with _maintenance_locks(settings, replay=True):
+        with _database(settings, journal=journal) as conn:
+            _check_schema(conn)
+            cursor = _cursor(conn, config, check_history=True)
+            core = _core_readiness(conn, cursor, head)
+            if core:
+                raise RestoreError(core)
+        with _database(settings, writable=True, journal=journal) as conn:
+            if read_head(settings) != head:
+                raise RestoreError("head_changed")
+            _check_schema(conn)
+            cursor = _cursor(conn, config, check_history=True)
+            core = _core_readiness(conn, cursor, head)
+            if core:
+                raise RestoreError(core)
+            built = build_sealed_index(settings, conn, cursor)
+            conn.rollback()
+            journal.unchanged()
+            conn.execute("PRAGMA main.synchronous=FULL")
+            if conn.execute("PRAGMA main.journal_mode").fetchone()[0] != "delete":
+                raise RestoreError("durable_journal_unavailable")
+            conn.execute("PRAGMA main.secure_delete=ON")
+            with _transaction(conn):
+                cursor = _cursor(conn, config, check_history=True)
+                core = _core_readiness(conn, cursor, head)
+                if core:
+                    raise RestoreError(core)
+                conn.execute(
+                    "INSERT OR REPLACE INTO source_restore_index_generations VALUES (1,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        built["generation_id"],
+                        cursor["lineage"],
+                        cursor["ledger_id"],
+                        cursor["epoch"],
+                        cursor["applied_seq"],
+                        cursor["applied_hash"],
+                        built["manifest_sha256"],
+                        built["index_filename"],
+                        built["index_sha256"],
+                        built["index_size_bytes"],
+                        now(),
+                    ),
+                )
+        result = status(settings)
+    return {
+        "status": "rebuilt",
+        "generation_id": built["generation_id"],
+        "index_sha256": built["index_sha256"],
+        "manifest_sha256": built["manifest_sha256"],
+        "documents": built["documents"],
+        "startup": result,
+    }
 
 
 def _plan(conn, settings, records, head):
