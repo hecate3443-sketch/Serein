@@ -9,7 +9,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, ConfigDict, StrictBool, BeforeValidator, field_validator, model_validator
 
 from serein.application import Application
-from serein.compat.scenes import Scenes
+from serein.compat.scenes import Scenes, sources
 from .read_text import arc_materials_text, favorites_text, find_arc_text, memory_text, recall_text
 
 
@@ -184,10 +184,14 @@ def _create_server(app, *, private, http):
 
     if "memory_write" in app.contributions.tools and not private:
         def write_scene(operation_id: str, title: SceneText, content: SceneText, cues: SceneCues,
-                        date: SceneDate, favorite: StrictBool | None = None) -> dict[str, Any]:
-            """Create a new authored Scene with title, content, 1..8 short cues and date (YYYY-MM-DD). The server generates its ID; no original evidence, source message IDs or kind are needed. Optional favorite requires the favorites feature. Reuse operation_id and identical arguments on retries. Use edit_scene for existing Scenes. Events belong to the transcript pipeline; Narrative prose uses narrative_volume's read/preview/save workflow."""
+                        date: SceneDate, favorite: StrictBool | None = None,
+                        evidence_refs: list[dict] | None = None) -> dict[str, Any]:
+            """Create a new authored Scene with title, content, 1..8 short cues and date (YYYY-MM-DD). The server generates its ID. Optional evidence_refs bind exact originals in the same save. Optional favorite requires the favorites feature. Reuse operation_id and identical arguments on retries. Use edit_scene for existing Scenes."""
             draft = Draft(title=title, body_md=content, cues=cues, date=date, favorite=favorite)
-            return services.write(operation_id, "save", {"kind":"scene", **draft.model_dump(exclude_none=True)}, scene_only=True)
+            request = {"kind":"scene", **draft.model_dump(exclude_none=True)}
+            if evidence_refs:
+                request["sources"] = sources(evidence_refs)
+            return services.write(operation_id, "save", request, scene_only=True)
 
         def edit_scene(operation_id: str, scene_id: SceneText, expected_revision: Annotated[int, Field(ge=1)],
                        title: SceneText | None = None, content: SceneText | None = None,

@@ -208,7 +208,8 @@ def test_http_mcp_auth_tools_and_single_lifecycle(tmp_path, monkeypatch, writabl
             assert rpc('tools/call', {'name':'resume', 'arguments':{'window_id':'synthetic-window'}})['isError']
             arguments = {'operation_id':'http-mcp-save', 'title':'Synthetic', 'content':'Saved over MCP', 'cues':['synthetic'], 'date':'2026-09-14'}
             saved = rpc('tools/call', {'name':'write_scene', 'arguments':arguments})['structuredContent']
-            retry = rpc('tools/call', {'name':'write_scene', 'arguments':arguments})['structuredContent']
+            retry = rpc('tools/call', {'name':'write_scene',
+                'arguments':{**arguments, 'evidence_refs':[]}})['structuredContent']
             assert saved['id'] == retry['id']
             reread = rpc('tools/call', {'name':'read_memory', 'arguments':{'identifier':saved['id']}})
             assert 'structuredContent' not in reread
@@ -232,6 +233,61 @@ def test_http_mcp_auth_tools_and_single_lifecycle(tmp_path, monkeypatch, writabl
                 assert rejected['isError']
         assert calls == ['start']
     assert calls == ['start', 'stop']
+
+
+def test_compat_scene_write_saves_exact_evidence_with_the_operation_receipt(tmp_path):
+    settings = Settings(tmp_path/'memory.db', writable=True)
+    with Store(settings.database):
+        pass
+    headers = {
+        'Authorization': 'Bearer synthetic-key',
+        'Accept': 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2025-03-26',
+    }
+    quote = '  Exact archived example。\n'
+    reference = {
+        'source_system': 'synthetic-archive', 'session_id': 'sample-window',
+        'message_id': 'sample-message', 'role': 'user', 'created_at': '2026-09-14T00:00:00Z',
+        'content': quote, 'binding_method': 'exact_original',
+    }
+    arguments = {
+        'operation_id': 'sample-scene-write', 'title': 'Synthetic', 'content': 'An authored scene',
+        'cues': ['synthetic'], 'date': '2026-09-14', 'evidence_refs': [reference],
+    }
+
+    with TestClient(create_app(settings, token='synthetic-key', live=True)) as client:
+        def rpc(method, request_id, params):
+            response = client.post('/mcp', headers=headers, json={
+                'jsonrpc': '2.0', 'id': request_id, 'method': method, 'params': params,
+            })
+            assert response.status_code == 200
+            reply = response.json()
+            assert reply['id'] == request_id
+            return reply['result']
+
+        def write(args):
+            return rpc('tools/call', args['operation_id'], {'name': 'write_scene', 'arguments': args})
+
+        saved = write(arguments)['structuredContent']
+        assert saved['kind'] == 'scene' and saved['status'] == 'saved'
+        assert write(arguments)['structuredContent']['id'] == saved['id']
+        current = client.get(f"/v1/memories/{saved['id']}", headers=headers).json()
+        assert current['document']['body_md'] == arguments['content']
+        assert [item['content'] for item in current['evidence']] == [quote]
+
+        assert write({**arguments, 'evidence_refs': [{**reference, 'content': 'Different'}]})['isError']
+        assert write({
+            **arguments, 'operation_id': 'bad-proof',
+            'evidence_refs': [reference, {**reference, 'content_sha256': '0' * 64}],
+        })['isError']
+        catalog = rpc('tools/list', 'catalog', {})['tools']
+        public = next(tool['inputSchema'] for tool in catalog if tool['name'] == 'write_scene')
+        assert set(public['required']) == {'content', 'cues'}
+        assert 'operation_id' not in public['properties']
+
+    with Store(settings.database, read_only=True) as store:
+        for table in ('documents', 'write_receipts', 'evidence_bindings', 'evidence_actions'):
+            assert store.conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 1
 
 
 @pytest.mark.parametrize('entry_path', ['/serein/mcp', '/serein/mcp/', '/mcp', '/mcp/'])
