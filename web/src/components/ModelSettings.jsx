@@ -199,12 +199,14 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
         throw new Error('长文起切字数需填写 1 到 100000 之间的整数。');
       for(const [value,max,label] of [[embeddingBatchSize,64,'向量每批条数'],[embeddingConcurrency,4,'向量请求并发数']])
         if(value===''||!Number.isInteger(Number(value))||Number(value)<1||Number(value)>max)throw new Error(`${label}需填写 1 到 ${max} 之间的整数。`);
+      const cooldown={...cooldownDraft};
       for (const key of ['cooldown_rounds','cooldown_hours']) {
         if (key in cooldownDraft && (!Number.isInteger(Number(cooldownDraft[key])) || Number(cooldownDraft[key]) < 1 || Number(cooldownDraft[key]) > 10000))
           throw new Error('冷却轮数与小时数需填写 1 到 10000 之间的整数。');
+        if (key in cooldown) cooldown[key]=Number(cooldown[key]);
       }
       const result=await instanceSettings({expected_version:config.settings_version,...modelsAndAssignments,dream:config.dream,
-        recall:{...passageDraft,...Object.fromEntries(Object.entries(cooldownDraft).map(([key,value])=>[key,key==='cooldown_mode'?value:Number(value)])),...Object.fromEntries(Object.entries(indexDraft).map(([key,value])=>[key,key==='index_catch_up'?value:Number(value)])),...('passage_min_chars' in passageDraft?{passage_min_chars:Number(passageMinChars)}:{}),
+        recall:{...passageDraft,...cooldown,...Object.fromEntries(Object.entries(indexDraft).map(([key,value])=>[key,key==='index_catch_up'?value:Number(value)])),...('passage_min_chars' in passageDraft?{passage_min_chars:Number(passageMinChars)}:{}),
           ...(recallThreshold!==null?{direct_threshold:Number(threshold)}:{}),
           ...Object.fromEntries(Object.entries(candidateThresholdDraft).map(([key,value])=>[key,Number(value)]))},upstream:{
         writer_enabled:config.upstream.writer_enabled,memory_enabled:config.upstream.memory_enabled,operit_enabled:config.upstream.operit_enabled}});
@@ -324,6 +326,9 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
             onChange={event=>setCooldownDraft(current=>({...current,[cooldownField]:event.target.value}))}/>
         </label>
         <p className="model-connection-help">网关聊天共用冷却，最多保留最近 200 条记忆交付记录。</p>
+        <label className="settings-toggle"><span><strong>自动召回去重</strong><small>来源证据完全相同、正文也相同的 Event 只带入一篇。已有冷却记录时，也会略过它的副本。</small></span>
+          <input type="checkbox" role="switch" disabled={busy} checked={cooldownDraft.dedupe_same_source_events ?? config.recall?.dedupe_same_source_events ?? false}
+            onChange={event=>setCooldownDraft(current=>({...current,dedupe_same_source_events:event.target.checked}))}/></label>
       </details>
       <details className="settings-menu"><summary><span>索引处理速度<small>每批 {embeddingBatchSize} 条 · 并发 {embeddingConcurrency}</small></span></summary>
         <p>默认每批最多 16 条、同时 1 个向量请求。按提供方的批量与限流要求调整，正文和长文分段共用这些设置；保存后生效。</p>
@@ -394,6 +399,7 @@ export function ModelSettings({page,onOpenEventGuide,onOpenPipeline,onOpenCatalo
       <summary><span>审阅与写入<small>旧 Event 回看{(config.pipeline.event_history_enabled??true)?'已开启':'已关闭'} · 材料取舍与追加规则</small></span></summary>
       <p className="model-connection-help">回看开启时，切分先读旧 Event 正文，需要时再补读原话。</p>
       <label className="settings-toggle"><span><strong>回看旧 Event</strong><small>默认开启。关闭后不加载旧 Event 及其来源候选，新原话只生成新 Event，不续写或合并旧 Event。归线仍可回看 Track，普通聊天的记忆召回不变；保存后用于新批次。</small></span><input type="checkbox" role="switch" checked={config.pipeline.event_history_enabled??true} onChange={event=>pipelineOption('event_history_enabled',event.target.checked)}/></label>
+      <label className="settings-toggle"><span><strong>短摘要与精选原话</strong><small>用于新批次中新建的 Event。用几句话写下经过，可附上核对过的原话。完整原话照常保留。</small></span><input type="checkbox" role="switch" checked={config.pipeline.short_card_enabled??false} onChange={event=>pipelineOption('short_card_enabled',event.target.checked)}/></label>
       {[
         ['joint_review_enabled','跨线联合审阅','有明确桥接时，让 Curator 一次核对相连的少量 Track；合并 Event 仍须逐字证据。'],
         ['material_review_enabled','逐条材料取舍','让 Curator 标明每条 owned 原话的写作用途，再传给 Writer；来源绑定仍完整保留。'],

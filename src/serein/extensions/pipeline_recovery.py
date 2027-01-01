@@ -98,16 +98,16 @@ def _frames(database, batch):
     published_replay = (batch['status'] in SOURCE_STATES
         and all(key in original for key in ('tracks', 'recent', 'next_track_ordinal', 'input_policy'))
         and bool(jobs) and all('routing_frame' in json.loads(row['request_json']) for row in jobs))
-    current_revision = p.runtime_revision()
+    revisions = p.compatible_runtime_revisions()
     if (original.get('contract') != p.CONTRACT
-            or (original.get('runtime_revision') != current_revision
+            or (original.get('runtime_revision') not in revisions
                 and not published_replay
                 and not (legacy_compacted and original.get('runtime_revision') in COMPACTED_ROUTER_REVISIONS))
             or original.get('scope') != batch['scope']):
         raise p.RoutingRecoveryError('route producer has an incompatible frozen contract: '
             f"producer={batch['id']}; status={batch['status']}; "
             f"contract={original.get('contract')!r}; expected_contract={p.CONTRACT!r}; "
-            f"runtime_revision={original.get('runtime_revision')!r}; current_runtime_revision={current_revision!r}; "
+            f"runtime_revision={original.get('runtime_revision')!r}; current_runtime_revision={revisions[0]!r}; "
             f"scope={original.get('scope')!r}; expected_scope={batch['scope']!r}")
     if not _same_scope(original, original.get('routing_messages', [])):
         raise p.RoutingRecoveryError('route producer messages do not belong to its frozen scope')

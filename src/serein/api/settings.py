@@ -236,6 +236,7 @@ class PipelinePatch(BaseModel):
     # True, matching the public edition's standard reduced-input behavior.
     curator_summary_first: bool | None = Field(default=None,strict=True)
     event_history_enabled: bool | None = Field(default=None,strict=True)
+    short_card_enabled: bool | None = Field(default=None,strict=True)
 
 
 class RecallPatch(BaseModel):
@@ -252,11 +253,12 @@ class RecallPatch(BaseModel):
     cooldown_mode: Literal['rounds', 'hours'] | None = None
     cooldown_rounds: int | None = Field(default=None, ge=1, le=10000, strict=True)
     cooldown_hours: int | None = Field(default=None, ge=1, le=10000, strict=True)
+    dedupe_same_source_events: bool | None = Field(default=None, strict=True)
 
     @field_validator('direct_threshold', 'body_candidate_threshold', 'cue_candidate_threshold',
                      'direct_pool_limit', 'passages_enabled', 'passage_min_chars',
                      'embedding_batch_size', 'embedding_concurrency', 'index_catch_up',
-                     'cooldown_mode', 'cooldown_rounds', 'cooldown_hours', mode='before')
+                     'cooldown_mode', 'cooldown_rounds', 'cooldown_hours', 'dedupe_same_source_events', mode='before')
     @classmethod
     def reject_null(cls, value):
         if value is None: raise ValueError('Recall settings cannot be null')
@@ -456,7 +458,7 @@ def routes(settings, auth):
                 ('direct_threshold','body_candidate_threshold','cue_candidate_threshold',
                  'direct_pool_limit','passages_enabled','passage_min_chars',
                  'embedding_batch_size','embedding_concurrency','index_catch_up',
-                 'cooldown_mode','cooldown_rounds','cooldown_hours')},
+                 'cooldown_mode','cooldown_rounds','cooldown_hours','dedupe_same_source_events')},
                 'memory_ready': status['ready'], 'memory_status':status,
                 'index_status':index_status(settings.database)}
 

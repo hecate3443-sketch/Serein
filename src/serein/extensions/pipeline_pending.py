@@ -22,13 +22,14 @@ def initialize(conn):
 def retain_legacy_batches(conn):
     """Expose old unfinished work even before the first post-upgrade model run."""
     from . import pipeline as p
-    revision=p.runtime_revision()
+    revisions=encode(p.compatible_runtime_revisions())
     for row in conn.execute("""SELECT * FROM pipeline_batches
         WHERE status IN ('pending','routing_only','retry_wait','needs_repair')
           AND (status<>'needs_repair' OR COALESCE(json_extract(result_json,'$.repair_kind'),'')<>'runtime_contract')
           AND (json_extract(input_json,'$.contract') IS NULL OR json_extract(input_json,'$.contract')<>?
-               OR json_extract(input_json,'$.runtime_revision') IS NULL OR json_extract(input_json,'$.runtime_revision')<>?)""",
-        (p.CONTRACT,revision)).fetchall():
+               OR json_extract(input_json,'$.runtime_revision') IS NULL
+               OR json_extract(input_json,'$.runtime_revision') NOT IN (SELECT value FROM json_each(?)))""",
+        (p.CONTRACT,revisions)).fetchall():
         detail={'status':'needs_repair','batch_id':row['id'],'scope':row['scope'],'repair_kind':'runtime_contract',
                 'reason':'版本已更新，旧任务原话与输出已保留；可按当前设置重新整理或预览拆批。',
                 'note':'其他聊天可继续，旧任务不会自动重发。'}
@@ -273,7 +274,8 @@ def resume(database,pending_id,*,replan=False):
         data=json.loads(row['input_json']);ids=set(json.loads(row['source_ids_json']))
         if not replan and resume_requires_replan(store.conn,row,data,ids):
             raise Conflict('这批切分已完成，原话全部暂缓，没有待补写的 Event。可以等待后续材料，或选择“重新切分，保留归线”。')
-        if data.get('runtime_revision')!=p.runtime_revision() and not replan:raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
+        if not replan and data.get('runtime_revision') not in p.compatible_runtime_revisions():
+            raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
         from .pipeline_recovery import _message_key
         frozen={m['id']:_message_key(m) for m in data.get('routing_messages',[]) if m['id'] in ids}
         originals=store.conn.execute('''SELECT r.*, rp.raw_id AS settled_id FROM lifecycle_active_raw_events r

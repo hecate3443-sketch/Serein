@@ -43,7 +43,7 @@ async function withModelSettings(run,initial={}) {
       const body=JSON.parse(options.body);saves.push(body);
       assert.equal(body.expected_version,state.settings_version);
       // Reproduce an older server that returns fields it cannot accept in PATCH.
-      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled'].includes(key));
+      for(const key of Object.keys(body.pipeline||{}))assert(['execution_mode','max_prompt_chars','timeout_seconds','event_history_enabled','short_card_enabled'].includes(key));
       if(rejectNext){rejectNext=false;return {ok:false,status:409,json:async()=>({detail:'synthetic save conflict'})};}
       const next={...state,...body,assignments:{...state.assignments,...body.assignments},pipeline:{...state.pipeline,...body.pipeline}};
       const known=new Set([...next.models,...next.upstreams.flatMap(item=>item.models)].map(item=>item.id));
@@ -150,6 +150,16 @@ test('catalog saves tolerate incompatible pipeline fields and preserve pending c
     await app.act(async()=>{field('回看旧 Event').click();});
     await click('保存自动摘要设置');
     assert.deepEqual(saves.at(-1).pipeline,{event_history_enabled:true});
+    assert.equal(field('短摘要与精选原话').checked,false);
+    await app.act(async()=>{field('短摘要与精选原话').click();});
+    await click('保存自动摘要设置');
+    assert.deepEqual(saves.at(-1).pipeline,{short_card_enabled:true});
+    assert.equal(state.pipeline.short_card_enabled,true);
+    await app.act(async()=>{app.setPage('models');app.setPage('summary');});
+    assert.equal(field('短摘要与精选原话').checked,true);
+    await app.act(async()=>{field('短摘要与精选原话').click();});
+    await click('保存自动摘要设置');
+    assert.deepEqual(saves.at(-1).pipeline,{short_card_enabled:false});
   });
 });
 
@@ -158,10 +168,13 @@ test('shared model saves preserve cooldown drafts until configuration is saved',
   await withModelSettings(async({app,state,saves,field,type,click})=>{
     await app.act(async()=>{app.setPage('configuration');});
     await type('冷却轮数','9');
+    assert.equal(field('自动召回去重').checked,false);
+    await app.act(async()=>{field('自动召回去重').click();});
     await app.act(async()=>{app.setPage('models');});
     await click('保存上游与模型');
     assert.equal('recall' in saves.at(-1),false);
     assert.equal(field('冷却轮数').value,'9');
+    assert.equal(field('自动召回去重').checked,true);
     await app.act(async()=>{app.setPage('summary');});
     await click('保存自动摘要设置');
     assert.equal('recall' in saves.at(-1),false);
@@ -169,9 +182,14 @@ test('shared model saves preserve cooldown drafts until configuration is saved',
     await app.act(async()=>{app.setPage('configuration');});
     await click('保存配置');
     assert.equal(state.recall.cooldown_rounds,9);
+    assert.equal(state.recall.dedupe_same_source_events,true);
     await click('保存配置');
     assert.equal('cooldown_rounds' in saves.at(-1).recall,false,'the submitted cooldown draft is cleared');
     assert.equal(field('冷却轮数').value,'9');
+    assert.equal(field('自动召回去重').checked,true);
+    await app.act(async()=>{field('自动召回去重').click();});
+    await click('保存配置');
+    assert.equal(saves.at(-1).recall.dedupe_same_source_events,false);
   });
 });
 
