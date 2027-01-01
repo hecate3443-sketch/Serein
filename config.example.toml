@@ -14,6 +14,7 @@ enabled = false
 direct_threshold = 0.65
 max_cards = 2
 candidate_limit = 50
+dedupe_same_source_events = false
 # Automatic mixed recall candidates before reranking (6–100); independent of candidate_limit.
 direct_pool_limit = 20
 passages_enabled = false

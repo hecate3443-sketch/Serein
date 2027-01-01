@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import scene
+from . import event, scene
 from .germany.candidates import CandidateGateway
 from .germany.memory_recall.typed_admission_shadow import evaluate_typed_admission_shadow
 from .germany.memory_recall.typed_candidate_shadow import rerank_lane_with_freshness
@@ -561,6 +561,8 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
         result['pre_cooldown_selected_refs']=[upstream._typed_owner_ref(row) for row in selected]
         suppressed=Counter();hits=[]
         reasons={row['ref']:row['reason'] for row in admission['candidates']}
+        duplicate_keys = (event.automatic_duplicate_keys(search.reader, query, engine.policy)
+                          if any(row['owner_kind'] == 'event' for row in selected) else None)
         for row in selected:
             ref=upstream._typed_owner_ref(row)
             if ref in query.delivered_ids:
@@ -570,6 +572,8 @@ def run(engine, query, result, gate, decision, embedding, *, cutoff, limit, use_
                 suppressed['state_changed_before_read']+=1;continue
             if obj['document']['revision']!=snapshot.objects[row['owner_id']]['document']['revision']:
                 suppressed['revision_changed_before_read']+=1;continue
+            if event.is_selected_duplicate(search.reader, obj, duplicate_keys):
+                suppressed['duplicate_event']+=1;continue
             hits.append({'id':row['owner_id'],'kind':row['owner_kind'],'object':obj,'score':row['score'],
                          'method':'cosine','admission':reasons[ref],'freshness':row.get('freshness'),
                          'rerank_score':scores.get(ref),'score_channels':row.get('score_components',{}),

@@ -31,17 +31,31 @@ _RUNTIME_CONTRACT_FILES = (
     'pipeline.py', 'pipeline_latest.py', 'pipeline_audit.py', 'pipeline_images.py',
     'pipeline_rules.py', 'pipeline_continuity.py', 'pipeline_materials.py',
     'pipeline_admission.py', 'pipeline_recovery.py', 'pipeline_limits.py', 'pipeline_tracks.py', 'pipeline_pending.py',
+    'pipeline_short_card.py',
 )
 
 
-def runtime_revision():
+def runtime_revision(*, normalize_newlines=False):
     """Invalidate unfinished frozen work when code or role rules change."""
     root=Path(__file__).parent
-    code={name:digest((root/name).read_bytes()) for name in _RUNTIME_CONTRACT_FILES}
-    code['../image_transcription.py']=digest((root.parent/'image_transcription.py').read_bytes())
+    def fingerprint(path):
+        source=path.read_bytes()
+        return digest(source.replace(b'\r\n',b'\n') if normalize_newlines else source)
+    code={name:fingerprint(root/name) for name in _RUNTIME_CONTRACT_FILES}
+    code['../image_transcription.py']=fingerprint(root.parent/'image_transcription.py')
     rules_root=root.parent/'resources'/'agents'
-    role_rules={role:digest((rules_root/role/'AGENTS.md').read_bytes()) for role in ROLES}
+    role_rules={role:fingerprint(rules_root/role/'AGENTS.md') for role in ROLES}
     return digest(encode({'contract':CONTRACT,'code':code,'rules':role_rules}))
+
+
+def compatible_runtime_revisions():
+    from .pipeline_config import SHORT_CARD_RUNTIME, SHORT_CARD_PREDECESSORS
+    current=runtime_revision()
+    # Only this reviewed transition can run pre-short-card jobs unchanged.
+    # Further changes to code or role rules still use the normal repair path.
+    if runtime_revision(normalize_newlines=True)==SHORT_CARD_RUNTIME:
+        return (current, *SHORT_CARD_PREDECESSORS)
+    return (current,)
 
 
 class PausedBatch(ValueError):
@@ -995,6 +1009,12 @@ def request_for(database,batch,role,**fields):
             full_rewrite=event['action'] in ('rewrite','merge')
             messages,reading=writer_reading_messages(event,component,context_read=bool(fields.get('context_read')))
             request['messages']=messages
+            short_card=(event['action']=='create' and not append_only
+                        and data.get('input_policy',{}).get('short_card_enabled',False))
+            if short_card:
+                from .pipeline_short_card import RULES
+                request['short_card']=True
+                request['rules']=latest._identity_text(RULES)
             request['writer_previous_body_only']=3
             request['writer_mode']='append' if append_only else 'rewrite' if full_rewrite else 'create'
             prompt=latest.build_event_writer_prompt(data['day'],'',messages,context_messages=reading,
@@ -1004,7 +1024,7 @@ def request_for(database,batch,role,**fields):
                                       if append_only else component['base_event_candidates']),
                 source_materials=[row for row in event.get('source_materials',[])
                                   if row['source_message_id'] in {message['id'] for message in messages}]
-                    if event.get('source_materials') is not None else None,append_only=append_only,
+                    if event.get('source_materials') is not None else None,append_only=append_only,short_card=short_card,
                 context_read=bool(fields.get('context_read')))
             if append_only:
                 remaining=latest.append_remaining_chars(selected_bases[0])
@@ -1149,6 +1169,12 @@ def validate(request,output):
                    for item in request.get('messages') or []]
             errors=latest.validate_event_writer_result(output,owned)
             if errors:raise ValueError('; '.join(errors))
+            if request.get('short_card'):
+                if output.get('evidence_sufficient'):
+                    from .pipeline_short_card import render
+                    render(request,output,max_chars=latest.EVENT_BODY_ACCEPT_MAX_CHARS)
+                elif 'quotes' in output and output['quotes']!=[]:
+                    raise ValueError('证据不足时 quotes 必须为空数组。')
 
 
 def record_attempt(database,job_id,output,error='',*,model=None,prompt_chars=None):
@@ -1268,7 +1294,7 @@ def _submit(database,job_id,output):
         latest.canonicalize_claim_group_ids(output)
     encoded_output=encode(output)
     if status.startswith('superseded_'):raise ValueError('任务输入已更新，请重新领取任务；原话和已完成的归线仍保留')
-    if request.get('runtime_revision')!=runtime_revision() or request.get('contract')!=CONTRACT:
+    if request.get('runtime_revision') not in compatible_runtime_revisions() or request.get('contract')!=CONTRACT:
         raise ValueError('Frozen runtime contract changed; explicitly rebuild the plan.')
     if existing_output:
         if existing_output!=encoded_output:raise Conflict('This job already has a different result')
@@ -1584,7 +1610,7 @@ def writer_task_view(request):
         return view
     view={key:request[key] for key in ('role','identity','batch_id','contract','runtime_revision',
         'execution','rules','prompt','images','image_input_mode',
-        'writer_previous_body_only','writer_mode','append_remaining_chars','context_read') if key in request}
+        'writer_previous_body_only','writer_mode','append_remaining_chars','context_read','short_card') if key in request}
     view['curator_image_transcriptions']=[{key:row[key] for key in
         ('source_message_id','position','sha256','evidence_role','unreadable') if key in row}
         for row in request.get('curator_image_transcriptions',[])]
@@ -1970,7 +1996,7 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
     batch=new_batch(database,include_recent,retry_repair=retry_repair)
     if not batch:return held_result(database) or {'status':'current','note':'No stable dialogue units are ready.'}
     data=json.loads(batch['input_json']);plans=[]
-    if data.get('runtime_revision')!=runtime_revision():
+    if data.get('runtime_revision') not in compatible_runtime_revisions():
         return json.loads(batch['result_json'])
     try:
         if batch['id'].startswith('route:'):
@@ -2069,6 +2095,9 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                     request=request_for(database,batch,'event_writer',messages=owned,event=event,component=reading,context_read=True)
                     written=await job(database,batch,request,f'event_writer:{index}:{ordinal}:context',runner)
                 written={key:value for key,value in written.items() if key not in ('result_or_unfinished','no_new_sources')}
+                if request.get('short_card') and written.get('evidence_sufficient'):
+                    from .pipeline_short_card import render
+                    written['event_draft']=render(request,written,max_chars=latest.EVENT_BODY_ACCEPT_MAX_CHARS)
                 if request.get('no_new_sources'):written['no_new_sources']=True
                 written['curator_image_transcriptions']=request.get('curator_image_transcriptions',[])
                 event_results.append((event,written))

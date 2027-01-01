@@ -159,6 +159,8 @@ class Recall:
         maximum = min(limit, self.policy.max_cards) if mode == "surface" else limit
         chosen = ordered[:maximum]
         with Reader(self.settings.database) as reader:
+            duplicate_keys = (event.automatic_duplicate_keys(reader, query, self.policy)
+                              if any(hit['kind'] == 'event' for hit in chosen) else None)
             for hit in chosen:
                 # Germany suppresses delivered winners without filling their
                 # slots with less relevant lower-ranked candidates.
@@ -172,6 +174,9 @@ class Recall:
                     continue
                 if obj["document"]["revision"] != hit["object"]["document"]["revision"]:
                     rejected["revision_changed_before_read"] += 1
+                    continue
+                if event.is_selected_duplicate(reader, obj, duplicate_keys):
+                    rejected['duplicate_event'] += 1
                     continue
                 hit["object"] = obj
                 pools[hit["kind"]]["items"].append(hit)

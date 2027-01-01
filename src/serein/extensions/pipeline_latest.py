@@ -1009,7 +1009,7 @@ def materialized_track_cards_payload(track_cards: list[dict[str, Any]] | None) -
         cards.append(card)
     return cards
 
-def build_event_writer_prompt(day: str, title: str, messages: list[dict[str, Any]], importance: int | None=None, track_context_events: list[dict[str, Any]] | None=None, context_messages: list[dict[str, Any]] | None=None, track_cards: list[dict[str, Any]] | None=None, source_activity_roles: dict[int, str] | None=None, previous_events: list[dict[str, Any]] | None=None, source_materials: list[dict[str, Any]] | None=None, include_role_rules: bool=True, append_only: bool=False, context_read: bool=False) -> str:
+def build_event_writer_prompt(day: str, title: str, messages: list[dict[str, Any]], importance: int | None=None, track_context_events: list[dict[str, Any]] | None=None, context_messages: list[dict[str, Any]] | None=None, track_cards: list[dict[str, Any]] | None=None, source_activity_roles: dict[int, str] | None=None, previous_events: list[dict[str, Any]] | None=None, source_materials: list[dict[str, Any]] | None=None, include_role_rules: bool=True, append_only: bool=False, context_read: bool=False, short_card: bool=False) -> str:
     _ = importance
     if append_only:
         old=[*(track_context_events or []),*(previous_events or [])]
@@ -1047,8 +1047,13 @@ def build_event_writer_prompt(day: str, title: str, messages: list[dict[str, Any
                     'kept_details': [], 'discarded_details': [],
                     'self_review': {key: key != 'owned_evidence_sufficient' for key in _SELF_REVIEW_KEYS},
                     'title': '', 'event_draft': ''}
+    length_hint = '正文通常控制在 500 字以内，不必写满；复杂经历可适当超出，短 Event 写清即停。'
+    if short_card:
+        sufficient['quotes'] = [{'source_message_id': 1, 'quote': example_quote, 'group': 1}]
+        insufficient['quotes'] = []
+        length_hint = 'event_draft 只写短摘要，逐字原话放 quotes；整张卡尽量不超过 500 字。'
     return (f'[memory_phase: sol_event_writer]\n日期：{day}（Asia/Shanghai）\n{title_hint}\n'
-            '正文通常控制在 500 字以内，不必写满；复杂经历可适当超出，短 Event 写清即停。\n\n'
+            f'{length_hint}\n\n'
             f'{rules_block}'
             '按 owned 原文写正文；不用返回 claim_groups 或 sentence_evidence。若额外返回收据，host 会校验来源与逐字引文。'
             'self_review 对象按格式保留，其中的布尔值是自报信息，不决定验收。\n'
